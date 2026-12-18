@@ -31,6 +31,9 @@ from reportlab.pdfgen import canvas
 sample_size = 100
 minimum_step_size = 100
 power_change_tolerance = 1e-6
+# Labels for unitless LabVIEW headers only. Values are never rescaled.
+lts_pressure_unit = "bar"
+lts_differential_pressure_unit = "hPa"
 
 # REFPROP fluid values are read at runtime. Install NIST REFPROP and either
 # the ctREFPROP Python bridge or CoolProp with access to the REFPROP backend.
@@ -96,6 +99,35 @@ lts_temperature_output_columns = [
     f"{column} [°C]"
     for column in lts_temperature_columns
 ]
+
+# Direct LabVIEW readings. Keep both accumulator channels and the sign of
+# every differential. None of these inputs is a saturation-pressure sensor.
+LTS_PRESSURE_CHANNELS = (
+    "P_COND_OUT", "DP_COND", "P_EVAP_IN", "DP_EVAP", "DP_ACC_IN", "DP_ACC_OUT",
+)
+
+
+def lts_pressure_name(column):
+    """Identify a pressure tap or differential, allowing a unit in the heading."""
+    name = re.sub(r"\s*(?:\[[^\]]*\]|\([^)]*\))$", "", str(column).strip()).upper()
+    return name if name in LTS_PRESSURE_CHANNELS else None
+
+
+def lts_pressure_heading(column):
+    name = lts_pressure_name(column)
+    suffix = str(column).strip()[len(name):].strip()
+    unit = lts_differential_pressure_unit if name.startswith("DP_") else lts_pressure_unit
+    return f"{name} {suffix}" if suffix else f"{name} [{unit}]"
+
+
+def lts_pressure_columns(columns):
+    """Use the acquisition order across files with different available channels."""
+    by_sensor = {name: [] for name in LTS_PRESSURE_CHANNELS}
+    for column in columns:
+        name = lts_pressure_name(column)
+        if name:
+            by_sensor[name].append(column)
+    return [col for group in by_sensor.values() for col in group]
 
 
 def get_settings_file():
@@ -1536,6 +1568,7 @@ def summary_value_options(results, part_type, test_details=None):
     """Available numeric results and established defaults for the PDF table."""
     frame = pd.DataFrame(results) if results is not None else pd.DataFrame()
     board = is_board_report(frame) or any(is_board_test_detail(d) for d in test_details or [])
+    measured_pressures = lts_pressure_columns(frame) if part_type == "LTS" else []
     catalog = ['DeltaT_CU [K]', 'Subcooling [K]', *psat_result_columns(frame), *tsat_result_columns(frame), *superheating_result_columns(frame),
                'W_OUT [W]', 'T_ADIA [°C]', 'T_CU_AVG [°C]', 'T_CU_MIN [°C]', 'T_CU_MAX [°C]',
                'DeltaT_CU_MIN [K]', 'DeltaT_CU_MAX [K]', 'Rth [K/W]',
@@ -1548,11 +1581,15 @@ def summary_value_options(results, part_type, test_details=None):
         lts_only = {"Subcooling [K]", *lts_temperature_output_columns, *psat_result_columns(frame),
                     *tsat_result_columns(frame), *superheating_result_columns(frame)}
         catalog = [c for c in catalog if c not in lts_only]
+    catalog.extend(measured_pressures)
     # Raw sensor channels can also be selected, without duplicating internal aliases.
-    catalog += [c for c in frame.columns if re.fullmatch(r'T_(?:CPU|CU|ADIA)(?:_[A-Za-z0-9]+)* \[°C\]', str(c))
+    catalog += [c for c in order_copper_columns(frame.columns)
+                if (copper_coordinates(c) or re.fullmatch(r'T_(?:CPU|CU|ADIA)(?:_[A-Za-z0-9]+)* \[°C\]', str(c)))
                 and c not in catalog and (not board or re.fullmatch(r'T_CPU_\d+ \[°C\]', str(c)))]
-    available = [c for c in dict.fromkeys(catalog) if c in frame and (pd.to_numeric(frame[c], errors='coerce').notna().any() or c in tsat_result_columns(frame) or c in superheating_result_columns(frame))]
-    # Pressure averages are added after the user chooses the pressure settings.
+    optional = {*measured_pressures, *tsat_result_columns(frame), *superheating_result_columns(frame)}
+    available = [c for c in dict.fromkeys(catalog) if c in frame and (
+        c in optional or pd.to_numeric(frame[c], errors='coerce').notna().any())]
+    # Saturation pressure averages are added after the user chooses the pressure settings.
     if part_type == 'LTS':
         for detail in test_details or []:
             for column in lts_ph_pressure_columns(detail):
@@ -1567,7 +1604,7 @@ def summary_value_options(results, part_type, test_details=None):
     if is_hybrid_campaign(frame) and 'DeltaT_CU [K]' not in available:
         defaults = ['T_CU_AVG [°C]']
     if part_type == 'LTS':
-        defaults += ['Subcooling [K]', *psat_result_columns(available)]
+        defaults += ['Subcooling [K]', *measured_pressures, *psat_result_columns(available)]
     elif 'T_ADIA [°C]' in available:
         defaults.append('T_ADIA [°C]')
     if board:
@@ -1663,7 +1700,8 @@ def draw_condition_summary_pages(pdf, results, part_type, page_number, configura
     frame['_New Condition Group'] = group_keys.ne(group_keys.shift())
     width, height = landscape(A4)
     # Split wide selections, repeating conditions and row IDs on every page.
-    per_group = max(1, 11-len(fixed))
+    # Keep the six pressure readings together for the usual hybrid summary.
+    per_group = max(1, (14 if lts_pressure_columns(selected) else 11) - len(fixed))
     metric_groups = [metrics[i:i+per_group] for i in range(0, len(metrics), per_group)] or [[]]
     rows_per_page = 27
     chunks = [frame.iloc[i:i+rows_per_page] for i in range(0,len(frame),rows_per_page)] or [frame]
@@ -1702,6 +1740,8 @@ def draw_condition_summary_pages(pdf, results, part_type, page_number, configura
                         text = ''
                     elif column == '_Summary Row':
                         text = str(int(value))
+                    elif lts_pressure_name(column):
+                        text = f'{value:.6g}'
                     elif isinstance(value,(int,float,np.number)):
                         text = f'{value:.3f}' if column == 'Rth [K/W]' else f'{value:.1f}'
                     else:
@@ -2484,6 +2524,9 @@ def read_csv_automatically(file_path):
     except UnicodeDecodeError:
         data = pd.read_csv(file_path, sep=None, engine="python", encoding="cp1252")
     data.columns = data.columns.astype(str).str.strip()
+    ordered = order_copper_columns(data.columns)
+    if ordered != list(data.columns):
+        data = data.loc[:, ordered]
     return data
 
 
@@ -2790,14 +2833,36 @@ def find_optional_column(data, candidates):
     return None
 
 
+def copper_coordinates(column):
+    """Return the one-based row and column, counted down and right from the top left."""
+    match = re.fullmatch(r"T_CU_(\d+)-(\d+)(?:\s*\[°C\])?", str(column).strip(), re.I)
+    if not match:
+        return None
+    row, col = map(int, match.groups())
+    if row < 1 or col < 1:
+        raise ValueError(f"{column}: copper row and column must start at 1.")
+    return row, col
+
+
+def order_copper_columns(columns):
+    """Move each coordinate heading with its readings, leaving other slots intact."""
+    ordered = list(columns)
+    positions = [(i, coord) for i, col in enumerate(ordered)
+                 if (coord := copper_coordinates(col)) is not None]
+    sensors = [ordered[i] for i, _ in sorted(positions, key=lambda item: item[1])]
+    for (index, _), sensor in zip(positions, sensors):
+        ordered[index] = sensor
+    return ordered
+
+
 def find_t_cu_columns(data):
     excluded = {
         "T_CU_MIN", "T_CU_MAX", "T_CU_AVG",
         "T_CU_DELTALOW", "T_CU_DELTAHIGH",
     }
     return [
-        column for column in data.columns
-        if column.upper().startswith("T_CU") and column.upper() not in excluded
+        column for column in order_copper_columns(data.columns)
+        if column.upper().startswith("T_CU") and column.upper().split("[")[0].strip() not in excluded
     ]
 
 
@@ -3018,6 +3083,20 @@ def numeric_average(data, column):
     return float(values.mean())
 
 
+def copper_average(step, column):
+    """A disconnected coordinate sensor leaves a gap without shifting its neighbors."""
+    if copper_coordinates(column) is None:
+        return numeric_average(step, column)
+    return finite_average(step[column])
+
+
+def finite_average(series):
+    """Mean of usable readings, or a blank result when no sample is usable."""
+    values = pd.to_numeric(series, errors="coerce")
+    values = values[np.isfinite(values)]
+    return float(values.mean()) if len(values) else np.nan
+
+
 def calculate_step_result(step, metadata, t_cu_columns):
     power_column = get_power_column(step)
     w_in = numeric_average(step, power_column)
@@ -3037,11 +3116,13 @@ def calculate_step_result(step, metadata, t_cu_columns):
         flow_rate = numeric_average(step, flow_column)
         measured_unit = metadata["flow_unit"]
     t_cu_averages = {
-        t_cu_output_name(column): numeric_average(step, column)
-        for column in t_cu_columns
+        t_cu_output_name(column): copper_average(step, column)
+        for column in order_copper_columns(t_cu_columns)
     }
 
-    values = list(t_cu_averages.values())
+    values = [v for v in t_cu_averages.values() if pd.notna(v)]
+    if not values:
+        raise ValueError("No valid copper temperatures were recorded for this plateau.")
     t_cu_min = min(values)
     t_cu_max = max(values)
     t_cu_avg = float(np.mean(values))
@@ -3065,6 +3146,12 @@ def calculate_step_result(step, metadata, t_cu_columns):
     t_adia = None
 
     if metadata["part_type"] == "LTS":
+        for column in lts_pressure_columns(step):
+            # Preserve recorded units, including explicit unit suffixes.
+            heading = lts_pressure_heading(column)
+            if heading in lts_averages:
+                raise ValueError(f"More than one input channel maps to {heading}.")
+            lts_averages[heading] = finite_average(step[column])
         for column in lts_temperature_columns:
             actual_column = find_column(step, [column])
             lts_averages[f"{column} [°C]"] = numeric_average(
@@ -3168,6 +3255,8 @@ def style_excel(
             colors[column] = "F4B183"
     for column in lts_temperature_output_columns:
         colors[column] = "DDEBF7"
+    for column in lts_pressure_columns(headers):
+        colors[column] = "D5EAE5"
     for column in [
         "T_CU_deltaLOW [K]", "T_CU_deltaHIGH [K]", "DeltaT_CU [K]",
         "Subcooling [K]", "T_ADIA [°C]",
@@ -3208,6 +3297,9 @@ def style_excel(
             for row in range(1, min(sheet.max_row, 100) + 1)
         )
         column_header = sheet.cell(1, column_index).value
+        pressure_sensor = lts_pressure_name(column_header)
+        if pressure_sensor:
+            maximum = max(maximum, len(column_header) + 4)
         maximum_width = 38 if column_header in component_headers else 23
         sheet.column_dimensions[get_column_letter(column_index)].width = min(
             max(maximum + 2, 11),
@@ -3217,7 +3309,7 @@ def style_excel(
             cell = sheet.cell(row, column_index)
             cell.border = Border(bottom=thin)
             if isinstance(cell.value, (int, float)):
-                cell.number_format = "0.00"
+                cell.number_format = "0.000###" if pressure_sensor else "0.00"
 
     for row in range(2, sheet.max_row + 1):
         sheet.cell(row, headers["W_IN [W]"]).number_format = "0.0"
@@ -3369,6 +3461,7 @@ def create_master_excel(
     if part_type == "LTS":
         lts_columns = [
             *lts_temperature_output_columns,
+            *lts_pressure_columns(results),
             "Subcooling [K]",
             *psat_result_columns(results),
             *tsat_result_columns(results),
@@ -3386,7 +3479,7 @@ def create_master_excel(
     # Match physical CPU IDs, not positions: a test may use CPUs 1, 3, 5, etc.
     # Missing powers remain blank when campaigns have different CPU sets.
     temperature_power_columns = []
-    for column in all_t_cu_columns:
+    for column in order_copper_columns(all_t_cu_columns):
         temperature_power_columns.append(column)
         match = re.fullmatch(r'T_(?:CPU|BOARD)_(\d+) \[°C\]', str(column), re.I)
         if match:
@@ -6026,6 +6119,22 @@ def t_cu_sensor_layout(t_cu_columns):
     complete labelled grid so no T_CU channel is omitted.
     """
     columns = sorted(t_cu_columns, key=natural_text_sort_key)
+    coordinates = {c: pos for c in columns if (pos := copper_coordinates(c))}
+    if coordinates:
+        if len(set(coordinates.values())) != len(coordinates):
+            raise ValueError("Two copper channels refer to the same plate position.")
+        rows = max(row for row, _ in coordinates.values())
+        cols = max(col for _, col in coordinates.values())
+        # Matplotlib y increases up the page, LabVIEW row numbers increase down.
+        # Only measured cells get a rectangle. Do not compact gaps in the plate.
+        layout = [(name, col - 1, rows - row, 1, 1, 1)
+                  for name, (row, col) in coordinates.items()]
+        # Keep any other copper sensors outside the physical grid.
+        other = [c for c in columns if c not in coordinates]
+        for i, name in enumerate(other):
+            layout.append((name, cols + .4 + i // rows, rows - 1 - i % rows, 1, 1, 1))
+        width = cols + (.4 + math.ceil(len(other) / rows) if other else 0)
+        return layout, (0, width), (0, rows)
     recognized_positions = {}
 
     position_patterns = [
@@ -6114,14 +6223,14 @@ def plateau_grid_shape(plateau_count):
 
 def build_plateau_snapshots(test_detail):
     """Calculate one T_CU-only color snapshot per accepted plateau."""
-    t_cu_columns = test_detail["t_cu_columns"]
+    t_cu_columns = order_copper_columns(test_detail["t_cu_columns"])
     snapshots = []
 
     for step in test_detail["steps"]:
         snapshot = {
             "power": numeric_average(step, get_power_column(step)),
             "temperatures": {
-                column: numeric_average(step, column)
+                column: copper_average(step, column)
                 for column in t_cu_columns
             },
         }
@@ -6157,8 +6266,23 @@ def draw_plateau_temperature_map(
     board_layout=False,
 ):
     """Draw one static colored T_CU sensor layout for a power plateau."""
+    grid = [pos for name, *_ in sensor_layout if (pos := copper_coordinates(name))]
+    if grid:
+        rows = max(row for row, _ in grid)
+        cols = max(col for _, col in grid)
+        axis.add_patch(plt.Rectangle((0, 0), cols, rows, facecolor="#F2F5F6",
+                                     edgecolor="#B9C9CE", linewidth=.7, zorder=0))
+        axis.vlines(range(1, cols), 0, rows, color="#D7E1E4", lw=.5, zorder=.5)
+        axis.hlines(range(1, rows), 0, cols, color="#D7E1E4", lw=.5, zorder=.5)
+        # Use a shared unit on the color bar so both lines fit small cells.
+        bounds = axis.get_position()
+        cell_size = 72 * min(bounds.width * axis.figure.get_figwidth() / x_limits[1],
+                             bounds.height * axis.figure.get_figheight() / y_limits[1])
+        font_size = min(9, cell_size * .29)
     for column, x, y, width, height, z_order in sensor_layout:
         temperature = snapshot["temperatures"][column]
+        if grid and not np.isfinite(temperature):
+            continue
         face_color = color_map(color_normalizer(temperature))
         red, green, blue, _ = face_color
         luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
@@ -6169,13 +6293,15 @@ def draw_plateau_temperature_map(
             width,
             height,
             facecolor=face_color,
-            edgecolor="#333333",
+            edgecolor="white" if grid else "#333333",
             linewidth=0.65,
             zorder=z_order,
         )
         axis.add_patch(rectangle)
-        label = (f"CPU{re.search(r'\d+', column).group()} | {temperature:.1f}°C"
-                 if board_layout else f"{short_t_cu_label(column)}\n{temperature:.1f}°C")
+        if board_layout:
+            label = f"CPU{re.search(r'\d+', column).group()} | {temperature:.1f}°C"
+        else:
+            label = f"{short_t_cu_label(column)}\n{temperature:.1f}" + ("" if grid else "°C")
         axis.text(
             x + width / 2,
             y + height / 2,
@@ -6212,6 +6338,7 @@ def make_test_raw_data_chart_image(
         return make_shift2dc_raw_data_chart_image(test_detail)
     data = test_detail["data"]
     t_cu_columns = test_detail["t_cu_columns"]
+    coordinate_map = any(copper_coordinates(c) for c in t_cu_columns)
     snapshots = build_plateau_snapshots(test_detail)
 
     if not snapshots:
@@ -6236,15 +6363,17 @@ def make_test_raw_data_chart_image(
     else:
         sensor_layout, x_limits, y_limits = t_cu_sensor_layout(t_cu_columns)
         plateau_rows, plateau_columns = plateau_grid_shape(len(snapshots))
+        if coordinate_map and len(snapshots) == 2:
+            plateau_rows, plateau_columns = 2, 1
 
     figure = plt.figure(figsize=(11.2, 6.35), facecolor="white")
     outer_grid = figure.add_gridspec(
         1,
         2,
-        width_ratios=[1.3, 1.0],
+        width_ratios=([.8, 1.3] if coordinate_map and plateau_columns == 1 else [1.3, 1.0]),
         left=0.035,
         right=0.985,
-        top=0.87 if board_test else 0.91,
+        top=0.87 if board_test or coordinate_map else 0.91,
         bottom=0.10,
         wspace=0.20,
     )
@@ -6252,14 +6381,16 @@ def make_test_raw_data_chart_image(
         plateau_rows + 1,
         plateau_columns,
         height_ratios=[1.0] * plateau_rows + [0.08],
-        hspace=0.42,
+        hspace=0.32 if coordinate_map else 0.42,
         wspace=0.16,
     )
 
+    map_panel = outer_grid[0].get_position(figure)
     figure.text(
-        0.285,
+        (map_panel.x0 + map_panel.x1) / 2,
         0.965,
         ("Plateau-average CPU maps\n" if board_test
+         else f"Copper plate · last {sample_size} samples\n" if coordinate_map
          else f"Plateau-average T_CU maps (last {sample_size} values)\n")
         +
         f"Color scale: {minimum_temperature:g}°C to "
@@ -6316,9 +6447,15 @@ def make_test_raw_data_chart_image(
     colorbar.set_label("T_CPU [°C]" if board_test else "T_CU [°C]", fontsize=7)
     colorbar.ax.tick_params(labelsize=6)
 
-    raw_axis = figure.add_subplot(outer_grid[1])
+    if coordinate_map:
+        trace_grid = outer_grid[1].subgridspec(2, 1, height_ratios=[4, 1], hspace=.25)
+        raw_axis = figure.add_subplot(trace_grid[0])
+        legend_axis = figure.add_subplot(trace_grid[1])
+        legend_axis.set_axis_off()
+    else:
+        raw_axis = figure.add_subplot(outer_grid[1])
     x_values, x_label = raw_t_cu_x_values(data)
-    line_colors = plt.get_cmap("tab10").colors
+    line_colors = plt.get_cmap("tab20" if coordinate_map else "tab10").colors
 
     for column_index, column in enumerate(
         sorted(t_cu_columns, key=natural_text_sort_key)
@@ -6343,12 +6480,17 @@ def make_test_raw_data_chart_image(
     if board_test:
         for row in test_detail["schedule"]:
             raw_axis.axvspan(row["Average from [s]"], row["End [s]"], color="#6DAD82", alpha=.15)
-    raw_axis.legend(
-        fontsize=6.2,
-        frameon=False,
-        loc="best",
-        ncol=2 if len(t_cu_columns) > 6 else 1,
-    )
+    if coordinate_map:
+        legend_axis.legend(*raw_axis.get_legend_handles_labels(), loc="center",
+                           ncol=4 if plateau_columns == 1 else 3, fontsize=6.6,
+                           columnspacing=1.2, frameon=False)
+    else:
+        raw_axis.legend(
+            fontsize=6.2,
+            frameon=False,
+            loc="best",
+            ncol=2 if len(t_cu_columns) > 6 else 1,
+        )
 
     image_buffer = BytesIO()
     figure.savefig(
@@ -6390,6 +6532,21 @@ def raw_test_page_title(metadata):
     return "Test T_CU detail - " + " | ".join(title_parts)
 
 
+def colormap_page_details(detail, wants_map):
+    """Give each coordinate map enough room for its position and reading."""
+    if is_board_test_detail(detail):
+        yield dict(detail, raw_data_only=not wants_map)
+        return
+    if len(detail["steps"]) <= 4 or not any(copper_coordinates(c) for c in detail["t_cu_columns"]):
+        yield detail
+        return
+    # Every page shows the complete time history and uses the same color range.
+    steps = sorted(detail["steps"], key=lambda step: numeric_average(step, get_power_column(step)))
+    pages = math.ceil(len(steps) / 4)
+    for index in range(pages):
+        yield dict(detail, steps=steps[4*index:4*index+4], map_page=f"{index+1}/{pages}")
+
+
 def draw_test_raw_data_page(
     pdf,
     test_detail,
@@ -6401,6 +6558,8 @@ def draw_test_raw_data_page(
     page_width, page_height = landscape(A4)
     metadata = test_detail["metadata"]
     page_title = raw_test_page_title(metadata)
+    if "map_page" in test_detail:
+        page_title += f"   ·   Maps {test_detail['map_page']}"
     if is_board_test_detail(test_detail):
         page_title = page_title.replace("T_CU", "T_CPU")
     title_size = fit_report_cell_font(
@@ -6687,12 +6846,12 @@ def create_pdf_report(
         wants_raw = (not include_colormaps and detail.get('raw_data_only') and
                      report_configuration.get('include_raw_data', True) and detail['source_file'] in selected_raw_files)
         if wants_map or wants_raw:
-            pdf.showPage()
-            page_number += 1
-            draw_test_raw_data_page(pdf,
-                dict(detail, raw_data_only=not wants_map) if is_board_test_detail(detail) else detail,
-                page_number, colormap_max_temperature=colormap_max_temperature,
-                colormap_min_temperature=colormap_min_temperature)
+            for page_detail in colormap_page_details(detail, wants_map):
+                pdf.showPage()
+                page_number += 1
+                draw_test_raw_data_page(pdf, page_detail, page_number,
+                    colormap_max_temperature=colormap_max_temperature,
+                    colormap_min_temperature=colormap_min_temperature)
 
     if report_configuration.get('include_transient_tests', bool(transient_details)):
         for detail in transient_details:
@@ -6790,6 +6949,7 @@ def process_heater_files(raw_files, output_folder, report_configuration, open_pd
     excel_output_file = output_folder / f"{output_prefix}{part_type}_Test_Averages.xlsx"
     report_output_file = output_folder / f"{output_prefix}{part_type}_Test_Report.pdf"
 
+    all_t_cu_columns = order_copper_columns(all_t_cu_columns)
     if not all_t_cu_columns:
         raise ValueError("No T_CU columns were found")
 
@@ -6922,6 +7082,8 @@ def hybrid_reference(headers):
 
 
 def correlation_role(header):
+    if lts_pressure_name(header):
+        return 'Experimental'
     if correlation_kind(header):
         return 'Condition'
     token = correlation_token(header)

@@ -59,6 +59,39 @@ those results blank. The tool never converts fan settings into airflow.
 DH is used for comparisons only. The standard LTS pressure settings apply.
 Transient runs ending in `_TR` are kept separate from plateau averages.
 
+### Copper plate coordinates
+
+For `T_CU_<row>-<column>`, both indices start at 1 in the upper left.
+Columns increase to the right and rows increase downward. The sensor
+`T_CU_2-1` sits directly below `T_CU_1-1`. The tool sorts the recorded
+channels numerically by row, then column, keeping readings with their headers.
+The cleaned CSV, Excel workbook, summary selector and plots use this order.
+The source hybrid CSV stays unchanged.
+
+Maps use the largest row and column numbers to size the plate. A sensor at
+`7-7` gives a 7 × 7 grid when it is the highest coordinate. Uninstrumented
+cells stay blank. A channel with no finite reading in a plateau is excluded
+from that plateau's copper statistics. Each report page shows up to four
+coordinate maps and the full temperature history. Existing left, middle,
+right and CPU layouts are unchanged.
+
+### Measured LTS pressures
+
+These optional channels use the same plateau window as the temperatures.
+They are selected by default under **Summary table**. Excel always includes
+the recorded channels, even if you deselect them in the PDF.
+
+| LabVIEW channels | Default unit |
+| --- | --- |
+| `P_COND_OUT`, `P_EVAP_IN` | bar |
+| `DP_COND`, `DP_EVAP`, `DP_ACC_IN`, `DP_ACC_OUT` | hPa (provisional) |
+
+If LabVIEW uses different units, change `lts_pressure_unit` or
+`lts_differential_pressure_unit` near the top of the script. Explicit units
+in the CSV header take precedence. The processor preserves the readings'
+sign and scale. The two accumulator channels remain separate. These channels
+do not generate pressure plots or substitute for `Psat`.
+
 ## Superheating and subcooling (LTS / Shift2DC)
 
 Select **Superheating [K]** in the report summary values to include

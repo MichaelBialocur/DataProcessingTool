@@ -130,5 +130,120 @@ class HybridLtsTests(unittest.TestCase):
                 tool.correlation_plan(path, title, 1, [(2, simulation)], mappings, ["Tevap"], "demo")
 
 
+class CoordinatePlateTests(unittest.TestCase):
+    raw = "3-3 3-5 4-4 5-3 5-5 1-1 1-4 1-7 2-2 2-6 4-1 4-7 6-2 6-6 7-1 7-4 7-7".split()
+    ordered = "1-1 1-4 1-7 2-2 2-6 3-3 3-5 4-1 4-4 4-7 5-3 5-5 6-2 6-6 7-1 7-4 7-7".split()
+    pressures = {
+        "P_COND_OUT [bar]": 2.314, "DP_COND [hPa]": 4.3,
+        "P_EVAP_IN [bar]": 2.318, "DP_EVAP [hPa]": 0.025,
+        "DP_ACC_IN [hPa]": -2.2, "DP_ACC_OUT [hPa]": 0.,
+    }
+
+    def fixture(self):
+        detail = hybrid_test()
+        step = detail["data"].drop(columns=["T_CU_1", "Psat"])
+        for i, sensor in enumerate(self.raw):
+            step["T_CU_" + sensor] = 30. + i
+        for heading, value in self.pressures.items():
+            step[heading.split()[0]] = value
+        detail.update(data=step, steps=[step], t_cu_columns=tool.find_t_cu_columns(step))
+        return detail
+
+    def test_read_and_reorder_columns_with_data(self):
+        data = self.fixture()["data"]
+        data.insert(10, "FAN_RPM", 1200)
+        with TemporaryDirectory() as directory:
+            raw, output = Path(directory) / "raw.csv", Path(directory) / "clean.csv"
+            data.to_csv(raw, sep=";", index=False)
+            original = raw.read_bytes()
+            cleaned = tool.create_cleaned_csv(raw, output)
+            self.assertEqual(raw.read_bytes(), original)
+            self.assertEqual(list(cleaned), list(pd.read_csv(output)))
+            self.assertEqual([c for c in cleaned if c.startswith("T_CU_")],
+                             ["T_CU_" + key for key in self.ordered])
+            for col in data:
+                np.testing.assert_array_equal(cleaned[col], data[col])
+                if not col.startswith("T_CU_"):
+                    self.assertEqual(cleaned.columns.get_loc(col), data.columns.get_loc(col))
+        cols = ["T_CU_10-1", "T_CU_1-10", "T_CU_2-1", "T_CU_1-2"]
+        self.assertEqual(tool.order_copper_columns(cols),
+                         ["T_CU_1-2", "T_CU_1-10", "T_CU_2-1", "T_CU_10-1"])
+
+    def test_grid_is_sparse_and_top_left_based(self):
+        columns = ["T_CU_" + key for key in self.raw]
+        layout, xlim, ylim = tool.t_cu_sensor_layout(columns)
+        self.assertEqual((xlim, ylim), ((0, 7), (0, 7)))
+        positions = {name: (x, y) for name, x, y, *_ in layout}
+        self.assertEqual(len(positions), 17)
+        for sensor in self.ordered:
+            row, col = map(int, sensor.split("-"))
+            self.assertEqual(positions["T_CU_" + sensor], (col - 1, 7 - row))
+        self.assertNotIn((1, 6), positions.values())
+        small, _, _ = tool.t_cu_sensor_layout(["T_CU_2-1", "T_CU_1-2", "T_CU_1-1 [°C]"])
+        self.assertEqual([item[1:3] for item in small], [(0, 1), (1, 1), (0, 0)])
+        legacy, _, _ = tool.t_cu_sensor_layout(["T_CU_L", "T_CU_MID", "T_CU_R"])
+        self.assertEqual([item[1:3] for item in legacy], [(0., 0.), (1.05, 0.), (2.10, 0.)])
+
+    def test_pressure_means_use_plateau_window_without_psat(self):
+        detail = self.fixture()
+        data = detail["data"]
+        early = data.iloc[:10].copy()
+        early["DP_EVAP"] = 999.
+        data.loc[0, "DP_COND"] = 14.3
+        full = pd.concat([early, data], ignore_index=True)
+        detail["steps"] = tool.split_into_power_steps(full, "W_HEATER")
+        detail["data"] = detail["steps"][0]
+        row = average(detail)
+        for key, value in self.pressures.items():
+            self.assertAlmostEqual(row[key], 4.4 if key == "DP_COND [hPa]" else value)
+            self.assertEqual(tool.correlation_role(key), "Experimental")
+        self.assertEqual(tool.lts_ph_pressure_columns(detail), [])
+        self.assertEqual(tool.psat_result_columns([*row]), [])
+        options, defaults = tool.summary_value_options([row], "LTS", [detail])
+        self.assertEqual([k for k in defaults if k in self.pressures], list(self.pressures))
+        self.assertEqual([k for k in options if tool.copper_coordinates(k)],
+                         ["T_CU_" + name + " [°C]" for name in self.ordered])
+        self.assertTrue(set(self.pressures).isdisjoint(tool.summary_value_options([row], "PHP")[0]))
+
+    def test_missing_channels_and_explicit_units(self):
+        detail = self.fixture()
+        data = detail["data"]
+        data["T_CU_1-1"] = np.nan
+        data["DP_ACC_OUT"] = np.nan
+        data.drop(columns="P_EVAP_IN", inplace=True)
+        data.rename(columns={"DP_EVAP": "DP_EVAP [Pa]"}, inplace=True)
+        row = average(detail)
+        self.assertNotIn("P_EVAP_IN [bar]", row)
+        self.assertTrue(np.isnan(row["DP_ACC_OUT [hPa]"]))
+        self.assertAlmostEqual(row["DP_EVAP [Pa]"], .025)
+        self.assertAlmostEqual(row["T_CU_AVG [°C]"], (sum(range(30, 47)) - 35) / 16)
+        self.assertTrue(np.isnan(tool.build_plateau_snapshots(detail)[0]["temperatures"]["T_CU_1-1"]))
+
+    def test_workbook_keeps_sensor_ids_and_signed_values(self):
+        row = average(self.fixture())
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "plate.xlsx"
+            columns = ["T_CU_" + key + " [°C]" for key in self.raw]
+            tool.create_master_excel([row], columns, "LTS", path)
+            book = openpyxl.load_workbook(path)
+            sheet = book.active
+            headers = tool.correlation_headers(sheet)
+            self.assertEqual([c for c in headers if tool.copper_coordinates(c)],
+                             ["T_CU_" + key + " [°C]" for key in self.ordered])
+            for index, key in enumerate(columns):
+                self.assertEqual(sheet.cell(2, headers[key]).value, 30 + index)
+            for key, value in self.pressures.items():
+                self.assertAlmostEqual(sheet.cell(2, headers[key]).value, value)
+            book.close()
+
+    def test_many_plateaus_keep_all_maps(self):
+        detail = self.fixture()
+        detail["steps"] = [detail["data"].assign(W_HEATER=w) for w in (400, 200, 300, 100, 500)]
+        parts = list(tool.colormap_page_details(detail, True))
+        self.assertEqual([p["map_page"] for p in parts], ["1/2", "2/2"])
+        self.assertEqual([s["power"] for p in parts for s in tool.build_plateau_snapshots(p)],
+                         [100, 200, 300, 400, 500])
+
+
 if __name__ == "__main__":
     unittest.main()
