@@ -29,6 +29,36 @@ NIST REFPROP itself is a separate installation. Property availability depends on
 
 The source combines the report-processing and correlation-analysis changes developed across the related project conversations. Experimental workbooks and raw measurements are not bundled.
 
+## Report setup and hybrid evaporators
+
+Choose **Test results** or **Correlation analysis** on the start screen.
+Both options support Tab and Enter. In report setup, PHP tests show the overview,
+summary and colormap controls for steady-state data. Only LTS tests show the
+Thermosyphon tab and the subcooling and superheating limits. CPU limits apply
+only to Shift2DC boards.
+
+For a hybrid evaporator with integrated PHPs, use an LTS filename like
+
+```text
+20261218_HybridEvapPDM_LTS-A01_R1336mzzE_DH200_FR60_Air_PFAN75_SS.csv
+```
+
+The tool keeps the full filename for tracing data and selecting files. It omits
+the test date from the report and groups the runs by evaporator ID, working
+fluid, filling ratio, evaporator–condenser height difference (DH in mm) and
+condenser fan setting (PFAN from 0 to 100%). Changing DH, PFAN or evaporator ID
+at fixed FR enables performance comparisons. Correlation imports use the same
+conditions plus heat load. The measured air inlet temperature can be selected
+as an extra match if needed.
+
+Use the usual LTS power and copper channels with `T_EVAP_IN`, `T_EVAP_OUT`,
+`T_COND_IN` and `T_COND_OUT`. The measured `T_AIR_IN` is needed for temperature
+rise and thermal resistance. Heat removal (`W_OUT`) also requires `T_AIR_OUT`
+and measured airflow in CFM or `VFR_AIR` in L/min. Missing measurements leave
+those results blank. The tool never converts fan settings into airflow.
+DH is used for comparisons only. The standard LTS pressure settings apply.
+Transient runs ending in `_TR` are kept separate from plateau averages.
+
 ## Superheating and subcooling (LTS / Shift2DC)
 
 Select **Superheating [K]** in the report summary values to include

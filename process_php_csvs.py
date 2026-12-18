@@ -527,6 +527,7 @@ def report_campaign_frame(all_results, test_details):
                   'Nominal T_IN [°C]': 'nominal_temperature'}
         row = {label: meta.get(key) for label, key in fields.items()}
         row['Source File'] = detail['source_file']
+        row.update(hybrid_conditions(meta))
         row['Test Mode'] = 'TR'
         row['Temperature source'] = 'board' if is_board_test_detail(detail) else 'copper'
         for name in ['W_IN [W]', 'W_OUT [W]', 'Plateau Duration [s]', 'Sample Count', 'T_IN [°C]',
@@ -563,16 +564,23 @@ def transient_panels(detail, configuration):
     add('Temperature spread', 'Temperature [°C]', {label+'_AVG': avg, label+'_MIN': low, label+'_MAX': high})
     add('Temperature rise above coolant inlet', 'ΔT [K]', {'Δ'+label: avg-inlet, 'Δ'+label+'_MIN': low-inlet, 'Δ'+label+'_MAX': high-inlet})
     add('Coolant temperatures', 'Temperature [°C]', {f'T_{medium}_IN': inlet, f'T_{medium}_OUT': outlet})
-    flow = values(['VFR_WATER', 'VFR', 'VFR_WATER_IN'] if medium == 'WATER' else
-                  ['CFM', 'CFM_AIR', 'AIR_CFM', 'VFR_AIR', 'VFR', 'VFR_AIR_IN'])
-    add('Coolant flow', meta['flow_unit'], {meta['flow_type']: flow})
+    if meta['flow_type'] == 'PFAN':
+        measured, flow_unit = measured_airflow(data)
+        flow = values([measured]) if measured else nan.copy()
+        if measured:
+            add('Measured airflow', flow_unit, {measured: flow})
+    else:
+        flow = values(['VFR_WATER', 'VFR', 'VFR_WATER_IN'] if medium == 'WATER' else
+                      ['CFM', 'CFM_AIR', 'AIR_CFM', 'VFR_AIR', 'VFR', 'VFR_AIR_IN'])
+        flow_unit = meta['flow_unit']
+        add('Coolant flow', flow_unit, {meta['flow_type']: flow})
     cpu_power_columns = shift2dc_cpu_power_columns(data) if is_board_test_detail(detail) else {}
     if cpu_power_columns:
         cpu_powers = data[list(cpu_power_columns.values())].apply(pd.to_numeric, errors='coerce')
         power = cpu_powers.sum(axis=1, min_count=len(cpu_power_columns))
     else:
         power = values(['W_PSU', 'W_HEATER', 'Total_Heat_Load_W'])
-    volume = flow * cfm_to_m3_s if meta['flow_type'] == 'CFM' else flow/60000
+    volume = flow * cfm_to_m3_s if flow_unit == 'CFM' else flow/60000
     removal = ((water_density*water_cp if medium == 'WATER' else air_density*air_cp) * volume * (outlet-inlet))
     add('Heat load and coolant heat removal', 'Heat load [W]', {'Total heat load': power, 'W_OUT': removal})
     add('Instantaneous thermal resistance', 'Rth [K/W]', {'Rth': (avg-inlet)/power.where(power > 0)})
@@ -601,7 +609,7 @@ def draw_transient_pages(pdf, detail, page_number, configuration):
         pdf.setFillColor(report_dark)
         pdf.setFont(report_bold_font, 16)
         pdf.drawString(32, height-32, f"Transient test - {detail['metadata']['part_type']}")
-        draw_wrapped_text(pdf, detail['source_file'], 32, height-49, width-64,
+        draw_wrapped_text(pdf, report_source_name(detail), 32, height-49, width-64,
                           font_size=8, leading=10, maximum_lines=2)
         pdf.setFont(report_regular_font, 8)
         pdf.drawString(32, height-79, 'Raw time series. No steady-state averaging. Rth is instantaneous; missing power is not inferred.')
@@ -774,7 +782,7 @@ def show_pressure_settings_dialog(parent, columns, existing):
     buttons = ttk.Frame(frame)
     buttons.grid(row=len(columns)+3, column=0, columnspan=4, sticky='e')
     ttk.Button(buttons, text='Cancel', command=dialog.destroy).pack(side='left', padx=7)
-    ttk.Button(buttons, text='Use settings', command=accept).pack(side='left')
+    ttk.Button(buttons, text='Use settings', style='Primary.TButton', command=accept).pack(side='left')
     dialog.grab_set()
     parent.wait_window(dialog)
     return answer['settings']
@@ -1247,7 +1255,7 @@ def draw_lts_ph_page(pdf, detail, page_number, records, dome, backend, pressure_
     pdf.setFont(report_bold_font, 16)
     pdf.drawString(32, height-32, 'LTS pressure-enthalpy diagram')
     pdf.setFillColor(report_grey)
-    draw_wrapped_text(pdf, f"{detail['metadata']['fluid']} | {detail['source_file']}",
+    draw_wrapped_text(pdf, f"{detail['metadata']['fluid']} | {report_source_name(detail)}",
                       32, height-49, width-64, font_size=7.5, leading=9, maximum_lines=2)
     pdf.setStrokeColor(report_light_grey)
     pdf.line(32, height-71, width-32, height-71)
@@ -1363,10 +1371,10 @@ def psat_comparison_groups(results):
 
 
 def make_psat_comparison_chart(results, metric):
-    condition_columns = performance_condition_columns()
+    condition_columns = performance_condition_columns(results)
     conditions = results[condition_columns].drop_duplicates()
     variations = performance_condition_variations(conditions)
-    flows = sorted({performance_flow_key(row['Flow Type'], row['Nominal Flow Rate'])
+    flows = sorted({performance_flow_key(row['Flow Type'], row[condition_columns[3]])
                     for _, row in conditions.iterrows()})
     figure, axis = plt.subplots(figsize=(11.2, 6.1))
     for index, (source, source_data) in enumerate(results.groupby('Source File', sort=True)):
@@ -1380,10 +1388,14 @@ def make_psat_comparison_chart(results, metric):
         if same_condition['Source File'].nunique() > 1:
             label += f' | Run {index+1}'
         flow = performance_flow_key(key[2], key[3])
-        color = adjust_performance_color_for_flow(performance_temperature_color(key[4]), flows.index(flow), len(flows))
+        if key[2] == 'PFAN':
+            color, marker = hybrid_series_style(key, conditions)
+        else:
+            color = adjust_performance_color_for_flow(performance_temperature_color(key[4]), flows.index(flow), len(flows))
+            marker = performance_orientation_marker(key[5])
         grouped, _ = add_heat_load_groups(source_data)
         series = grouped.groupby('_Heat Load Group', sort=True).agg({'W_IN [W]':'mean', metric:'mean'}).sort_values('W_IN [W]')
-        plot_performance_series(axis, series, metric, color, performance_orientation_marker(key[5]), label)
+        plot_performance_series(axis, series, metric, color, marker, label)
     first = results.iloc[0]
     title = performance_common_condition_title(first['Condition Value'], conditions, variations)
     if first['Condition Type'] != 'FR':
@@ -1399,13 +1411,21 @@ def make_psat_comparison_chart(results, metric):
     return buffer
 
 
+def assembly_label(row):
+    label = f"EVAP: {row.get('Evaporator Name', '')}"
+    condenser = row.get("Condenser Name")
+    if pd.notna(condenser) and condenser:
+        label += f" | COND: {condenser}"
+    return label
+
+
 def draw_psat_comparison_page(pdf, results, metric, page_number):
     width, height = landscape(A4)
     pdf.setFillColor(report_dark)
     pdf.setFont(report_bold_font, 16)
     pdf.drawString(32, height-32, 'Psat comparison')
     first = results.iloc[0]
-    subtitle = (f"EVAP: {first.get('Evaporator Name', '')} | COND: {first.get('Condenser Name', '')} | "
+    subtitle = (f"{assembly_label(first)} | "
                 'Plateau-average pressure, bar absolute')
     pdf.setFillColor(report_grey)
     draw_wrapped_text(pdf, subtitle, 32, height-50, width-64, font_size=8, leading=10, maximum_lines=2)
@@ -1444,11 +1464,14 @@ def make_superheating_subcooling_chart(results, metric, configuration):
         first = source_data.iloc[0]
         condition = (f"FR {format_number(first['Condition Value'])}%" if first['Condition Type'] == 'FR'
                      else f"Charge {format_number(first['Condition Value'])}")
-        label = (f"{condition} | {first['Flow Type']} {format_number(first['Nominal Flow Rate'])}"
-                 f" | {'T_AIR' if first['Flow Type'] == 'CFM' else 'TW'} {format_number(first['Nominal T_IN [°C]'])}°C")
-        orientation = str(first.get('Orientation', '')).strip()
-        if orientation and orientation.lower() not in ('nan', 'n/a', 'none'):
-            label += f' | {orientation}'
+        if first['Flow Type'] == 'PFAN':
+            label = f"{condition} | DH {first['DH [mm]']:g} mm | PFAN {first['PFAN [%]']:g}%"
+        else:
+            label = (f"{condition} | {flow_rate_report_label(first['Flow Type'], first['Nominal Flow Rate'])}"
+                     f" | {inlet_temperature_report_label(first['Coolant'], first['Nominal T_IN [°C]'], True)}")
+            orientation = str(first.get('Orientation', '')).strip()
+            if orientation and orientation.lower() not in ('nan', 'n/a', 'none'):
+                label += f' | {orientation}'
         comment = str(first.get('Comment', '')).strip()
         if comment and comment.lower() != 'nan':
             label += ' | ' + comment
@@ -1493,7 +1516,7 @@ def draw_superheating_subcooling_page(pdf, results, metric, page_number, configu
     pdf.setFont(report_bold_font, 16)
     pdf.drawString(32, height-32, 'Superheating and subcooling')
     first = results.iloc[0]
-    subtitle = (f"EVAP: {first.get('Evaporator Name', '')} | COND: {first.get('Condenser Name', '')} | "
+    subtitle = (f"{assembly_label(first)} | "
                 f"Fluid: {first.get('Working Fluid', '')} | {metric}")
     pdf.setFillColor(report_grey)
     draw_wrapped_text(pdf, subtitle, 32, height-50, width-64, font_size=8, leading=10, maximum_lines=2)
@@ -1518,6 +1541,13 @@ def summary_value_options(results, part_type, test_details=None):
                'DeltaT_CU_MIN [K]', 'DeltaT_CU_MAX [K]', 'Rth [K/W]',
                'T_EVAP_IN [°C]', 'T_EVAP_OUT [°C]', 'T_COND_IN [°C]', 'T_COND_OUT [°C]',
                'T_IN [°C]', 'T_OUT [°C]', 'Flow Rate', 'Water / scheduled power [%]']
+    if is_hybrid_campaign(frame):
+        catalog.remove("Flow Rate")
+        catalog.extend(["Airflow [CFM]", "Airflow [l/min]"])
+    if part_type != "LTS":
+        lts_only = {"Subcooling [K]", *lts_temperature_output_columns, *psat_result_columns(frame),
+                    *tsat_result_columns(frame), *superheating_result_columns(frame)}
+        catalog = [c for c in catalog if c not in lts_only]
     # Raw sensor channels can also be selected, without duplicating internal aliases.
     catalog += [c for c in frame.columns if re.fullmatch(r'T_(?:CPU|CU|ADIA)(?:_[A-Za-z0-9]+)* \[°C\]', str(c))
                 and c not in catalog and (not board or re.fullmatch(r'T_CPU_\d+ \[°C\]', str(c)))]
@@ -1534,6 +1564,8 @@ def summary_value_options(results, part_type, test_details=None):
                     if result_metric not in available:
                         available.append(result_metric)
     defaults = ['DeltaT_CU [K]']
+    if is_hybrid_campaign(frame) and 'DeltaT_CU [K]' not in available:
+        defaults = ['T_CU_AVG [°C]']
     if part_type == 'LTS':
         defaults += ['Subcooling [K]', *psat_result_columns(available)]
     elif 'T_ADIA [°C]' in available:
@@ -1572,16 +1604,19 @@ def row_summary_payload(results, selected_values):
         fixed.append(('Condition Type', 'FR / charge'))
     fixed.append(('Condition Value', 'FR [%]' if kinds == {'FR'} else 'Charge' if kinds == {'Charge'} else 'FR / charge value'))
     flows = set(frame['Flow Type'].dropna())
-    if len(flows) > 1:
-        fixed.append(('Flow Type','Flow type'))
-    fixed.append(('Nominal Flow Rate', 'VFR\n[l/min]' if flows == {'VFR'} else 'CFM' if flows == {'CFM'} else 'Flow\n[l/min or CFM]'))
-    media = set(frame['Coolant'].dropna())
-    fixed.append(('Nominal T_IN [°C]', 'T_AIR\n[°C]' if media == {'Air'} else 'TW\n[°C]' if media == {'Water'} else 'T_IN nominal\n[°C]'))
+    if is_hybrid_campaign(frame):
+        fixed.extend([("DH [mm]", "DH\n[mm]"), ("PFAN [%]", "PFAN\n[%]")])
+    else:
+        if len(flows) > 1:
+            fixed.append(('Flow Type','Flow type'))
+        fixed.append(('Nominal Flow Rate', 'VFR\n[l/min]' if flows == {'VFR'} else 'CFM' if flows == {'CFM'} else 'Flow\n[l/min or CFM]'))
+        media = set(frame['Coolant'].dropna())
+        fixed.append(('Nominal T_IN [°C]', 'T_AIR\n[°C]' if media == {'Air'} else 'TW\n[°C]' if media == {'Water'} else 'T_IN nominal\n[°C]'))
     fixed.append(('W_IN [W]', 'Total heat\nload [W]'))
     if 'Comment' in frame and frame['Comment'].fillna('').astype(str).str.strip().ne('').any():
         fixed.append(('Comment', 'Comment'))
     sort_columns = [c for c in ['Evaporator Name', 'Condenser Name', 'Working Fluid', 'Condition Type',
-                    'Condition Value','Flow Type','Nominal Flow Rate','Nominal T_IN [°C]','Orientation',
+                    'Condition Value','DH [mm]','PFAN [%]','Flow Type','Nominal Flow Rate','Nominal T_IN [°C]','Orientation',
                     'Source File','W_IN [W]'] if c in frame]
     frame = frame.sort_values(sort_columns, kind='stable', na_position='last')
     # Sequential IDs distinguish identical conditions and identify horizontal continuations.
@@ -1619,9 +1654,10 @@ def draw_condition_summary_pages(pdf, results, part_type, page_number, configura
     chosen = configuration.get('summary_value_columns')
     selected = defaults if chosen is None else [c for c in dict.fromkeys(chosen) if c in available]
     frame, fixed, metrics, context = row_summary_payload(results, selected)
-    subcooling_limit, cpu_limit, superheating_limit = summary_red_thresholds(configuration)
+    if part_type == "LTS":
+        subcooling_limit, cpu_limit, superheating_limit = summary_red_thresholds(configuration)
     group_columns = [c for c in ['Part Name', 'Evaporator Name', 'Condenser Name', 'Working Fluid',
-        'Coolant', 'Condition Type', 'Condition Value', 'Flow Type', 'Nominal Flow Rate',
+        'Coolant', 'Condition Type', 'Condition Value', 'DH [mm]', 'PFAN [%]', 'Flow Type', 'Nominal Flow Rate',
         'Nominal T_IN [°C]', 'Orientation'] if c in frame]
     group_keys = frame[group_columns].astype(object).where(frame[group_columns].notna(), '').apply(tuple, axis=1)
     frame['_New Condition Group'] = group_keys.ne(group_keys.shift())
@@ -1670,7 +1706,7 @@ def draw_condition_summary_pages(pdf, results, part_type, page_number, configura
                         text = f'{value:.3f}' if column == 'Rth [K/W]' else f'{value:.1f}'
                     else:
                         text = str(value)
-                    alert = summary_cell_exceeds_limit(column, value, results, configuration)
+                    alert = part_type == "LTS" and summary_cell_exceeds_limit(column, value, results, configuration)
                     cell_fill = reportlab_colors.HexColor('#F3A6A6') if alert else fill
                     draw_summary_cell(pdf,x,y,cell_width,15,text,cell_fill,font_size=7)
                     x += cell_width
@@ -1681,7 +1717,16 @@ def draw_condition_summary_pages(pdf, results, part_type, page_number, configura
                     pdf.setLineWidth(.5)
             pdf.setFillColor(report_grey)
             pdf.setFont(report_regular_font,7)
-            pdf.drawString(32,42, f'Red cells: Subcooling > {subcooling_limit:g} K; Superheating > {superheating_limit:g} K; T_CPU > {cpu_limit:g}°C. Blanks: unavailable.')
+            limits = []
+            if part_type == 'LTS':
+                if 'Subcooling [K]' in selected:
+                    limits.append(f'Subcooling > {subcooling_limit:g} K')
+                if superheating_result_columns(selected):
+                    limits.append(f'Superheating > {superheating_limit:g} K')
+                if is_board_report(results):
+                    limits.append(f'T_CPU > {cpu_limit:g}°C')
+            note = ('Red cells: ' + '  |  '.join(limits) + '.  ') if limits else ''
+            pdf.drawString(32, 42, note + 'Blank cells indicate unavailable values.')
             draw_page_footer(pdf,page_number,width)
     return page_number
 
@@ -1724,7 +1769,8 @@ def default_report_configuration(
             performance_characterization_ratios
         ),
         "include_repeated_tests": repeated_group_count > 0,
-        "include_psat_comparison": any(lts_ph_pressure_columns(d) for d in test_details),
+        "include_psat_comparison": any(d["metadata"].get("part_type") == "LTS" and
+                                       lts_ph_pressure_columns(d) for d in test_details),
         "include_ph_diagram": False,
         "ph_allow_estimated_pressure": False,
         "ph_assume_saturated_endpoints": True,
@@ -1734,7 +1780,8 @@ def default_report_configuration(
         "pressure_settings": {},
         "include_colormaps": True,
         "include_raw_data": board_tests,
-        "include_test_summary": board_tests or bool(has_filling_ratio_analysis),
+        "include_test_summary": board_tests or bool(has_filling_ratio_analysis) or any(
+            d["metadata"].get("flow_type") == "PFAN" and not is_transient_detail(d) for d in test_details),
         "summary_value_columns": None,
         "summary_subcooling_limit": 5.0,
         "summary_superheating_limit": 1.0,
@@ -1753,6 +1800,8 @@ def default_report_configuration(
 def report_test_selection_label(test_detail):
     """Build a compact, unique label for one selectable per-test page."""
     metadata = test_detail["metadata"]
+    if metadata.get("flow_type") == "PFAN":
+        return hybrid_label(metadata) + " | " + (metadata.get("comment") or "reference")
     if metadata["condition_type"] == "FR":
         condition = f"FR {metadata['condition_value']:g}%"
     else:
@@ -1807,7 +1856,7 @@ def show_report_configuration_dialog(
         print(f"Report interface unavailable ({error}); using default options.")
         return defaults
 
-    root.title("JJ Cooling - Report setup")
+    root.title("JJ Cooling | Report setup")
     screen_width = root.winfo_screenwidth()
     screen_height = root.winfo_screenheight()
     window_width = min(980, max(760, screen_width - 80))
@@ -1820,43 +1869,26 @@ def show_report_configuration_dialog(
     root.minsize(min(820, window_width), min(650, window_height))
     root.attributes("-topmost", True)
 
-    style = ttk.Style(root)
-    try:
-        style.theme_use("vista" if os.name == "nt" else "clam")
-    except tk.TclError:
-        pass
-    style.configure("Title.TLabel", font=("Segoe UI", 16, "bold"))
-    style.configure("Heading.TLabel", font=("Segoe UI", 10, "bold"))
-
-    setup_canvas = tk.Canvas(root, highlightthickness=0)
-    setup_scroll = ttk.Scrollbar(root, orient="vertical", command=setup_canvas.yview)
-    setup_scroll.pack(side="right", fill="y")
-    setup_canvas.pack(side="left", fill="both", expand=True)
-    setup_canvas.configure(yscrollcommand=setup_scroll.set)
-    outer = ttk.Frame(setup_canvas, padding=18)
-    setup_window = setup_canvas.create_window((0, 0), window=outer, anchor="nw")
-    outer.bind("<Configure>", lambda _event: setup_canvas.configure(scrollregion=setup_canvas.bbox("all")))
-    setup_canvas.bind("<Configure>", lambda event: setup_canvas.itemconfigure(setup_window, width=event.width))
-    outer.columnconfigure(0, weight=1)
-    outer.rowconfigure(4, weight=1)
-
-    ttk.Label(
-        outer,
-        text="Report setup",
-        style="Title.TLabel",
-    ).grid(row=0, column=0, sticky="w")
-    ttk.Label(
-        outer,
-        text="Review the detected campaign and choose the optional PDF sections.",
-    ).grid(row=1, column=0, sticky="w", pady=(2, 12))
+    style = apply_desktop_style(root)
+    hybrid = any(d["metadata"].get("flow_type") == "PFAN" for d in test_details)
+    is_lts = part_type == "LTS"
+    desktop_header(root, "Report setup", compact=True)
+    action_frame = ttk.Frame(root, padding=(18, 11))
+    action_frame.pack(side="bottom", fill="x")
+    notebook = ttk.Notebook(root)
+    notebook.pack(fill="both", expand=True, padx=16, pady=(10, 14))
+    outer = report_tab(notebook, "Overview")
+    summary_tab = report_tab(notebook, "Summary table") if steady_details else None
+    lts_tab = report_tab(notebook, "Thermosyphon") if is_lts else None
+    maps_tab = report_tab(notebook, "Colormaps") if steady_details else None
 
     summary_frame = ttk.LabelFrame(outer, text="Detected test campaign", padding=10)
     summary_frame.grid(row=2, column=0, sticky="ew")
-    for column in range(4):
-        summary_frame.columnconfigure(column, weight=1)
+    for column in range(3):
+        summary_frame.columnconfigure(column, weight=1, uniform="campaign")
 
     summary_items = [
-        ("Part type", part_type),
+        ("Part type", "HybridEvapPDM · LTS" if hybrid else part_type),
         ("Number of CSV tests", str(len(test_details))),
         ("Transient tests (_TR)", str(transient_count)),
         ("Working fluid", ", ".join(sorted(fluids))),
@@ -1879,6 +1911,13 @@ def show_report_configuration_dialog(
             ),
         ),
     ]
+    if hybrid:
+        for label, key, unit in [("Evaporator ID", "evaporator_name", ""),
+                                 ("Height difference · DH", "dh_mm", " mm"),
+                                 ("Condenser fan · PFAN", "fan_power_percent", "%")]:
+            values = sorted({d["metadata"][key] for d in test_details})
+            summary_items.append((label, ", ".join(
+                str(v) if not unit else f"{v:g}{unit}" for v in values)))
     for item_index, (label, value) in enumerate(summary_items):
         row = (item_index // 3) * 2
         column = item_index % 3
@@ -1889,14 +1928,14 @@ def show_report_configuration_dialog(
         ).grid(row=row, column=column, sticky="w", padx=(0, 14))
         ttk.Label(
             summary_frame,
-            text=value,
+            text=value, wraplength=max(185, (window_width - 160)//3), justify="left",
         ).grid(row=row + 1, column=column, sticky="w", padx=(0, 14), pady=(1, 8))
 
     property_lines = [
         format_refprop_property_line(
             fluid,
             fluid_properties[fluid],
-            include_error=True,
+            include_error=False,
         )
         for fluid in sorted(fluids)
     ]
@@ -1909,7 +1948,7 @@ def show_report_configuration_dialog(
     property_start_row = 2 * math.ceil(len(summary_items) / 3)
     ttk.Label(
         summary_frame,
-        text="REFPROP working-fluid properties",
+        text="Working-fluid properties",
         style="Heading.TLabel",
     ).grid(
         row=property_start_row,
@@ -2004,13 +2043,16 @@ def show_report_configuration_dialog(
     )
 
     summary_variable = tk.BooleanVar(value=defaults["include_test_summary"])
-    ttk.Checkbutton(
-        options_frame, text="Include test summaries (averages and tables)", variable=summary_variable,
-    ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+    if steady_details:
+        ttk.Checkbutton(options_frame, text="Include the test summary table", variable=summary_variable
+                        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+    else:
+        colormap_checkbox.grid_remove()
+        summary_variable.set(False)
 
     pressure_columns = list(dict.fromkeys(
         column for detail in test_details for column in lts_ph_pressure_columns(detail)
-    ))
+    )) if is_lts else []
     psat_variable = tk.BooleanVar(value=defaults['include_psat'])
     psu_variable = tk.BooleanVar(value=defaults['include_psu_temperatures'])
     pressure_settings_holder = {'settings': {}}
@@ -2021,17 +2063,20 @@ def show_report_configuration_dialog(
             pressure_settings_holder['settings'] = settings
         return settings is not None
 
-    if board_tests:
-        psat_checkbox = ttk.Checkbutton(options_frame,
+    if is_lts:
+        lts_options = ttk.LabelFrame(lts_tab, text="Thermosyphon analysis", padding=12)
+        lts_options.grid(row=0, column=0, sticky="ew")
+    if board_tests and is_lts:
+        psat_checkbox = ttk.Checkbutton(lts_options,
             text='Include Psat / T_sat comparison pages' + ('' if pressure_columns else ' (no Psat found)'),
             variable=psat_variable)
         psat_checkbox.grid(row=4, column=0, sticky='w', pady=(8, 0))
-        pressure_button = ttk.Button(options_frame, text='Pressure units / reference...', command=edit_pressure_settings)
+        pressure_button = ttk.Button(lts_options, text='Pressure units / reference...', command=edit_pressure_settings)
         pressure_button.grid(row=4, column=1, sticky='w', pady=(8, 0))
         if not pressure_columns:
             psat_checkbox.state(['disabled'])
             pressure_button.state(['disabled'])
-        psu_checkbox = ttk.Checkbutton(options_frame,
+        psu_checkbox = ttk.Checkbutton(lts_options,
             text='Include electronics PSU temperature pages'
                  + ('' if defaults['include_psu_temperatures'] else ' (no T_PSU found)'), variable=psu_variable)
         psu_checkbox.grid(row=5, column=0, columnspan=2, sticky='w', pady=(8, 0))
@@ -2040,36 +2085,36 @@ def show_report_configuration_dialog(
 
     psat_comparison_variable = tk.BooleanVar(value=defaults['include_psat_comparison'])
     superheating_variable = tk.BooleanVar(value=defaults['include_superheating_subcooling'])
-    if part_type == 'LTS':
-        ttk.Checkbutton(options_frame, text='Include superheating and subcooling comparison pages',
-                        variable=superheating_variable).grid(row=16, column=0, columnspan=2, sticky='w', pady=(8,0))
+    if is_lts:
+        ttk.Checkbutton(lts_options, text='Include superheating and subcooling comparison pages',
+                        variable=superheating_variable).grid(row=1, column=0, columnspan=2, sticky='w', pady=(8,0))
     ph_variable = tk.BooleanVar(value=False)
     ph_estimated_variable = tk.BooleanVar(value=False)
     ph_endpoints_variable = tk.BooleanVar(value=True)
-    if part_type == 'LTS':
-        comparison_checkbox = ttk.Checkbutton(options_frame, text='Include Psat comparison pages'
+    if is_lts:
+        comparison_checkbox = ttk.Checkbutton(lts_options, text='Include Psat comparison pages'
             + ('' if pressure_columns else ' (no Psat found)'), variable=psat_comparison_variable)
-        comparison_checkbox.grid(row=11, column=0, columnspan=2, sticky='w', pady=(8, 0))
+        comparison_checkbox.grid(row=2, column=0, columnspan=2, sticky='w', pady=(8, 0))
         if not pressure_columns:
             comparison_checkbox.state(['disabled'])
-        ttk.Checkbutton(options_frame, text='Include p-h diagrams (one path per heat-load plateau)',
+        ttk.Checkbutton(lts_options, text='Include p-h diagrams (one path per heat-load plateau)',
                         variable=ph_variable).grid(row=6, column=0, columnspan=2, sticky='w', pady=(8, 0))
         if not board_tests:
-            pressure_button = ttk.Button(options_frame, text='Pressure units / reference...', command=edit_pressure_settings)
-            pressure_button.grid(row=7, column=1, sticky='w')
+            pressure_button = ttk.Button(lts_options, text='Pressure units / reference...', command=edit_pressure_settings)
+            pressure_button.grid(row=3, column=0, sticky='w', pady=(8, 0))
             if not pressure_columns:
                 pressure_button.state(['disabled'])
-        ph_estimate_checkbox = ttk.Checkbutton(options_frame,
+        ph_estimate_checkbox = ttk.Checkbutton(lts_options,
             text='If Psat is missing: estimate pressure from saturated T_EVAP_OUT', variable=ph_estimated_variable)
         ph_estimate_checkbox.grid(row=8, column=0, columnspan=2, sticky='w')
-        ph_endpoint_checkbox = ttk.Checkbutton(options_frame,
+        ph_endpoint_checkbox = ttk.Checkbutton(lts_options,
             text='Near saturation: assume liquid at evap-in/cond-out, vapor at evap-out/cond-in',
             variable=ph_endpoints_variable)
         ph_endpoint_checkbox.grid(row=9, column=0, columnspan=2, sticky='w')
-        ttk.Label(options_frame, text=('Shift2DC: Q=0.5 at evap-out/cond-in; measured Psat corrected by +/- rho_liq*g*0.19 m. '
+        ttk.Label(lts_options, text=('Shift2DC: Q=0.5 at evap-out/cond-in; measured Psat corrected by +/- rho_liq*g*0.19 m. '
                   'The near-saturation checkbox applies to liquid endpoints only.' if any(is_shift2dc_file(Path(d['source_file'])) for d in steady_details) else
                   'One pressure is used for all four states. Near saturation means within 0.2 K; uncheck to omit ambiguous points.'),
-                  wraplength=820).grid(row=10, column=0, columnspan=2, sticky='w', pady=(2, 0))
+                  wraplength=max(500, window_width - 155)).grid(row=10, column=0, columnspan=2, sticky='w', pady=(2, 0))
         def update_ph_controls(*_args):
             for widget in [ph_estimate_checkbox, ph_endpoint_checkbox]:
                 widget.state(['!disabled'] if ph_variable.get() else ['disabled'])
@@ -2090,8 +2135,11 @@ def show_report_configuration_dialog(
     if board_tests and len(summary_frame_data) and 'Temperature source' not in summary_frame_data:
         summary_frame_data = pd.DataFrame(shift2dc_report_rows(summary_frame_data.to_dict('records')))
     summary_options, summary_defaults = summary_value_options(summary_frame_data, part_type, test_details)
-    summary_values_frame = ttk.LabelFrame(options_frame, text='Values in the summary table', padding=8)
-    summary_values_frame.grid(row=12, column=0, columnspan=2, sticky='ew', pady=(10,0))
+    summary_values_frame = ttk.LabelFrame(summary_tab or outer, text='Values in the summary table', padding=12)
+    if steady_details:
+        ttk.Checkbutton(summary_tab, text="Include the test summary table", variable=summary_variable
+                        ).grid(row=0, column=0, sticky="w", pady=(0, 10))
+        summary_values_frame.grid(row=1, column=0, sticky='ew')
     ttk.Label(summary_values_frame, text='Conditions and heat load are always shown. Choose the result columns below.').grid(
         row=0, column=0, columnspan=3, sticky='w', pady=(0,5))
     summary_value_variables = {}
@@ -2117,50 +2165,56 @@ def show_report_configuration_dialog(
     summary_variable.trace_add('write', update_summary_controls)
     update_summary_controls()
 
-    thresholds_frame = ttk.LabelFrame(options_frame, text='Summary red-cell thresholds', padding=8)
-    thresholds_frame.grid(row=14, column=0, columnspan=2, sticky='ew', pady=(8,0))
-    subcooling_limit_variable = tk.StringVar(value='5')
-    cpu_limit_variable = tk.StringVar(value='100')
-    superheating_limit_variable = tk.StringVar(value='1')
-    ttk.Label(thresholds_frame, text='Subcooling above [K = °C difference]:').grid(row=0, column=0, sticky='w')
-    ttk.Entry(thresholds_frame, textvariable=subcooling_limit_variable, width=7).grid(row=0, column=1, padx=(5,18))
-    ttk.Label(thresholds_frame, text='T_CPU above [°C]:').grid(row=0, column=2, sticky='w')
-    ttk.Entry(thresholds_frame, textvariable=cpu_limit_variable, width=7).grid(row=0, column=3, padx=5)
-    if part_type == 'LTS':
-        ttk.Label(thresholds_frame, text='Superheating above [K = °C difference]:').grid(row=1, column=0, sticky='w', pady=(6,0))
-        ttk.Entry(thresholds_frame, textvariable=superheating_limit_variable, width=7).grid(row=1, column=1, padx=(5,18), pady=(6,0))
-
-    details_frame = ttk.LabelFrame(options_frame, text='Tests for extra details: Psat / T_sat, PSU temperatures and p-h', padding=8)
-    details_frame.grid(row=15, column=0, columnspan=2, sticky='ew', pady=(10,0))
-    detail_variables = {d['source_file']: tk.BooleanVar(value=True) for d in steady_details}
-    detail_buttons = ttk.Frame(details_frame)
-    detail_buttons.pack(fill='x')
-    def set_all_details(value):
-        for variable in detail_variables.values():
-            variable.set(value)
-    ttk.Button(detail_buttons, text='Select all', command=lambda: set_all_details(True)).pack(side='left')
-    ttk.Button(detail_buttons, text='Clear all', command=lambda: set_all_details(False)).pack(side='left', padx=6)
-    ttk.Label(details_frame, text='Only enabled extra sections are included, grouped consecutively for each selected test.').pack(anchor='w', pady=4)
-    detail_canvas = tk.Canvas(details_frame, height=130, highlightthickness=0)
-    detail_scroll = ttk.Scrollbar(details_frame, orient='vertical', command=detail_canvas.yview)
-    detail_scroll.pack(side='right', fill='y')
-    detail_canvas.pack(fill='x', expand=True)
-    detail_canvas.configure(yscrollcommand=detail_scroll.set)
-    detail_inner = ttk.Frame(detail_canvas)
-    detail_window = detail_canvas.create_window((0,0), window=detail_inner, anchor='nw')
-    detail_inner.columnconfigure(1, weight=1)
-    detail_inner.bind('<Configure>', lambda _event: detail_canvas.configure(scrollregion=detail_canvas.bbox('all')))
-    detail_canvas.bind('<Configure>', lambda event: detail_canvas.itemconfigure(detail_window, width=event.width))
-    for index, detail in enumerate(steady_details):
-        ttk.Checkbutton(detail_inner, variable=detail_variables[detail['source_file']]).grid(row=index,column=0,sticky='n')
-        ttk.Label(detail_inner, text=detail['source_file'], wraplength=760).grid(row=index,column=1,sticky='w',pady=2)
+    threshold_variables = {}
+    detail_variables = {}
+    if is_lts and steady_details:
+        limits_frame = ttk.LabelFrame(summary_tab, text="Highlight values above these limits in red", padding=12)
+        limits_frame.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        limits = [("Subcooling [K]", "summary_subcooling_limit"),
+                  ("Superheating [K]", "summary_superheating_limit")]
+        if board_tests:
+            limits.append(("T_CPU [°C]", "summary_cpu_temperature_limit"))
+        for row, (label, key) in enumerate(limits):
+            variable = tk.StringVar(value=f"{defaults[key]:g}")
+            threshold_variables[key] = variable
+            ttk.Label(limits_frame, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Entry(limits_frame, textvariable=variable, width=8).grid(row=row, column=1, padx=14)
+        title = "Test details · Psat, T_SAT, PSU temperatures and p–h" if board_tests else "Tests for p–h diagrams"
+        details_frame = ttk.LabelFrame(lts_tab, text=title, padding=10)
+        details_frame.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        detail_variables = {d['source_file']: tk.BooleanVar(value=True) for d in steady_details}
+        detail_buttons = ttk.Frame(details_frame)
+        detail_buttons.pack(fill='x')
+        def set_all_details(value):
+            for variable in detail_variables.values():
+                variable.set(value)
+        ttk.Button(detail_buttons, text='Select all', command=lambda: set_all_details(True)).pack(side='left')
+        ttk.Button(detail_buttons, text='Clear all', command=lambda: set_all_details(False)).pack(side='left', padx=6)
+        ttk.Label(details_frame, text='Only enabled extra sections are included, grouped consecutively for each selected test.').pack(anchor='w', pady=4)
+        detail_canvas = tk.Canvas(details_frame, height=130, highlightthickness=0)
+        enable_scrolling(detail_canvas)
+        detail_scroll = ttk.Scrollbar(details_frame, orient='vertical', command=detail_canvas.yview)
+        detail_scroll.pack(side='right', fill='y')
+        detail_canvas.pack(fill='x', expand=True)
+        detail_canvas.configure(yscrollcommand=detail_scroll.set)
+        detail_inner = ttk.Frame(detail_canvas)
+        detail_window = detail_canvas.create_window((0,0), window=detail_inner, anchor='nw')
+        detail_inner.columnconfigure(1, weight=1)
+        detail_inner.bind('<Configure>', lambda _event: detail_canvas.configure(scrollregion=detail_canvas.bbox('all')))
+        detail_canvas.bind('<Configure>', lambda event: detail_canvas.itemconfigure(detail_window, width=event.width))
+        for index, detail in enumerate(steady_details):
+            ttk.Checkbutton(detail_inner, variable=detail_variables[detail['source_file']]).grid(row=index,column=0,sticky='n')
+            ttk.Label(detail_inner, text=detail['source_file'], wraplength=max(440, window_width - 180)).grid(row=index,column=1,sticky='w',pady=2)
 
     tests_frame = ttk.LabelFrame(
-        outer,
+        maps_tab or outer,
         text="Tests included in the colormap section",
         padding=8,
     )
-    tests_frame.grid(row=4, column=0, sticky="nsew")
+    if steady_details:
+        ttk.Checkbutton(maps_tab, text="Include per-test maps and raw data", variable=colormap_variable
+                        ).grid(row=0, column=0, sticky="w", pady=(0, 10))
+        tests_frame.grid(row=1, column=0, sticky="nsew")
     tests_frame.columnconfigure(0, weight=1)
     tests_frame.rowconfigure(1, weight=1)
 
@@ -2198,6 +2252,7 @@ def show_report_configuration_dialog(
         highlightbackground="#C8C8C8",
         height=230,
     )
+    enable_scrolling(tests_canvas)
     tests_scrollbar = ttk.Scrollbar(
         list_container,
         orient="vertical",
@@ -2303,11 +2358,9 @@ def show_report_configuration_dialog(
 
     def accept_configuration():
         try:
-            subcooling_limit, cpu_limit, superheating_limit = summary_red_thresholds({
-                'summary_subcooling_limit': subcooling_limit_variable.get().replace(',', '.'),
-                'summary_superheating_limit': superheating_limit_variable.get().replace(',', '.'),
-                'summary_cpu_temperature_limit': cpu_limit_variable.get().replace(',', '.'),
-            })
+            limits = {key: float(variable.get().replace(',', '.')) for key, variable in threshold_variables.items()}
+            if limits:
+                summary_red_thresholds(limits)
         except (ValueError, TypeError):
             messagebox.showerror('Invalid summary threshold', 'Enter finite numbers for all thresholds.', parent=root)
             return
@@ -2382,10 +2435,8 @@ def show_report_configuration_dialog(
             "include_raw_data": include_colormaps and board_tests,
             "include_test_summary": summary_variable.get(),
             "summary_value_columns": [c for c,v in summary_value_variables.items() if v.get()],
-            "summary_subcooling_limit": subcooling_limit,
-            "summary_superheating_limit": superheating_limit,
+            **limits,
             "include_superheating_subcooling": part_type == "LTS" and superheating_variable.get(),
-            "summary_cpu_temperature_limit": cpu_limit,
             "selected_detail_files": selected_detail_files,
             "selected_raw_files": selected_files,
             "selected_colormap_files": selected_files,
@@ -2398,18 +2449,13 @@ def show_report_configuration_dialog(
         result_holder["configuration"] = None
         root.destroy()
 
-    action_frame = ttk.Frame(outer)
-    action_frame.grid(row=5, column=0, sticky="e", pady=(12, 0))
-    ttk.Button(
-        action_frame,
-        text="Cancel",
-        command=cancel_configuration,
-    ).pack(side="left", padx=(0, 8))
-    ttk.Button(
-        action_frame,
-        text="Generate Excel and PDF",
-        command=accept_configuration,
-    ).pack(side="left")
+    ttk.Button(action_frame, text="Generate Excel and PDF", style="Primary.TButton",
+               command=accept_configuration).pack(side="right")
+    ttk.Button(action_frame, text="Cancel", command=cancel_configuration).pack(side="right", padx=(0, 10))
+    count = len(test_details)
+    ttk.Label(action_frame, text=f"{part_type}   ·   {count} CSV file{'s' if count != 1 else ''}",
+              style="Muted.TLabel").pack(side="left")
+    root.bind("<Escape>", lambda _event: cancel_configuration())
 
     root.protocol("WM_DELETE_WINDOW", cancel_configuration)
     root.after(250, lambda: root.attributes("-topmost", False))
@@ -2441,9 +2487,71 @@ def read_csv_automatically(file_path):
     return data
 
 
+def is_hybrid_file(file_path):
+    return bool(re.search(r"(?:^|_)HybridEvapPDM_LTS(?:-|_)", Path(file_path).stem, re.I))
+
+
+def parse_hybrid_filename(file_path):
+    """Read HybridEvapPDM independently of the older EVAP-/COND- LTS syntax."""
+    numeric = r"[+-]?\d+(?:[.pP]\d+)?"
+    match = re.fullmatch(
+        rf"(?:.+_)?HybridEvapPDM_LTS-(?P<id>.+?)_(?P<fluid>[^_]+)_"
+        rf"DH(?P<dh>{numeric})_FR(?P<fr>{numeric})_Air_PFAN(?P<fan>{numeric})_"
+        r"(?P<mode>SS|TR)(?P<comment>.*)", file_path.stem, re.I,
+    )
+    if not match:
+        raise ValueError(
+            f"{file_path.name}: expected Date_HybridEvapPDM_LTS-<id>_<fluid>_"
+            "DH<mm>_FR<percent>_Air_PFAN<0-100>_SS.csv (or _TR)."
+        )
+    evaporator = match["id"].strip().strip('"').strip()
+    if not evaporator:
+        raise ValueError(f"{file_path.name}: the evaporator ID is missing.")
+    def number(field):
+        value = float(match[field].lower().replace("p", "."))
+        if not math.isfinite(value):
+            raise ValueError(f"{file_path.name}: invalid {field} value.")
+        return value
+    fan, dh, fr = number("fan"), number("dh"), number("fr")
+    if not 0 <= fan <= 100:
+        raise ValueError(f"{file_path.name}: PFAN must be between 0 and 100%.")
+    return {
+        "part_type": "LTS", "part_number": evaporator, "part_name": f"LTS-{evaporator}",
+        "evaporator_name": evaporator, "condenser_name": None, "report_prefix": "HybridEvapPDM",
+        "fluid": match["fluid"], "condition_type": "FR", "condition_value": fr,
+        "medium": "Air", "dh_mm": dh, "fan_power_percent": fan,
+        "flow_type": "PFAN", "flow_unit": "%", "flow_type_explicit": True,
+        "orientation": "N/A", "nominal_flow_rate": None, "nominal_temperature": None,
+        "test_mode": match["mode"].upper(), "comment": match["comment"].strip("_ "),
+    }
+
+
+def is_hybrid_campaign(results):
+    return "Flow Type" in results and len(results) > 0 and results["Flow Type"].eq("PFAN").all()
+
+
+def hybrid_conditions(metadata):
+    if metadata.get("flow_type") != "PFAN":
+        return {}
+    return {"DH [mm]": metadata["dh_mm"], "PFAN [%]": metadata["fan_power_percent"]}
+
+
+def report_source_name(detail):
+    """Keep the full source key for file selection, excluding the date only on report pages."""
+    name = detail["source_file"]
+    if detail["metadata"].get("flow_type") == "PFAN":
+        return re.sub(r"^.*?(?=HybridEvapPDM_LTS-)", "", name, flags=re.I)
+    return name
+
+
+def hybrid_label(metadata):
+    return (f"EVAP {metadata['evaporator_name']} | FR {metadata['condition_value']:g}%"
+            f" | DH {metadata['dh_mm']:g} mm | PFAN {metadata['fan_power_percent']:g}%")
+
+
 def parse_file_name(file_path):
     """
-    Parse both supported filename structures.
+    Parse PHP, conventional LTS, Shift2DC and hybrid evaporator filenames.
 
     PHP example:
     e-Durable_PHP-AD-ED-5-1-1_R1336mzzE_OS_Ch5_Water_TW30_VFR1_SS.csv
@@ -2451,6 +2559,9 @@ def parse_file_name(file_path):
     LTS example:
     R&D2_LTS_EVAP-spreading-A_COND-AD-ED-4-1-1_R1336mzzE_Ch61_Water_TW30_VFR1_SS.csv
     """
+    file_path = Path(file_path)
+    if is_hybrid_file(file_path):
+        return parse_hybrid_filename(file_path)
     parts = file_path.stem.split("_")
 
     type_index = None
@@ -2749,6 +2860,16 @@ def create_cleaned_csv(raw_file, output_file):
     return data
 
 
+def measured_airflow(data):
+    """Fan setting alone gives no volumetric flow or calorimetric power."""
+    for names, unit in [(["CFM", "CFM_AIR", "AIR_CFM"], "CFM"),
+                        (["VFR_AIR", "VFR_AIR_IN", "VFR"], "l/min")]:
+        column = find_optional_column(data, names)
+        if column is not None and pd.to_numeric(data[column], errors="coerce").notna().any():
+            return column, unit
+    return None, None
+
+
 def get_medium_columns(data, medium, flow_type=None):
     if medium == "Water":
         inlet = find_column(data, ["T_WATER_IN", "T_WATER_INLET"])
@@ -2777,6 +2898,9 @@ def get_power_column(data):
 
 def complete_nominal_conditions(metadata, data):
     """Provide stable file-level flow/T_IN values if filename values are absent."""
+    if metadata.get("flow_type") == "PFAN":
+        # Ambient readings are measurements, not controlled temperature setpoints.
+        return
     if metadata.get('test_mode') == 'TR':
         medium = metadata['medium'].upper()
         inlet_column = find_optional_column(data, [f'T_{medium}_IN', f'T_{medium}_INLET'])
@@ -2896,16 +3020,22 @@ def numeric_average(data, column):
 
 def calculate_step_result(step, metadata, t_cu_columns):
     power_column = get_power_column(step)
-    inlet_column, outlet_column, flow_column = get_medium_columns(
-        step,
-        metadata["medium"],
-        metadata["flow_type"],
-    )
-
     w_in = numeric_average(step, power_column)
-    t_in = numeric_average(step, inlet_column)
-    t_out = numeric_average(step, outlet_column)
-    flow_rate = numeric_average(step, flow_column)
+    hybrid = metadata["flow_type"] == "PFAN"
+    if hybrid:
+        def optional_average(column):
+            return float(pd.to_numeric(step[column], errors="coerce").mean()) if column else np.nan
+        t_in = optional_average(find_optional_column(step, ["T_AIR_IN", "T_AIR_INLET"]))
+        t_out = optional_average(find_optional_column(step, ["T_AIR_OUT", "T_AIR_OUTLET"]))
+        flow_column, measured_unit = measured_airflow(step)
+        flow_rate = optional_average(flow_column)
+    else:
+        inlet_column, outlet_column, flow_column = get_medium_columns(
+            step, metadata["medium"], metadata["flow_type"])
+        t_in = numeric_average(step, inlet_column)
+        t_out = numeric_average(step, outlet_column)
+        flow_rate = numeric_average(step, flow_column)
+        measured_unit = metadata["flow_unit"]
     t_cu_averages = {
         t_cu_output_name(column): numeric_average(step, column)
         for column in t_cu_columns
@@ -2924,7 +3054,7 @@ def calculate_step_result(step, metadata, t_cu_columns):
 
     density = water_density if metadata["medium"] == "Water" else air_density
     cp = water_cp if metadata["medium"] == "Water" else air_cp
-    if metadata["flow_type"] == "CFM":
+    if measured_unit == "CFM":
         volumetric_flow_m3_s = flow_rate * cfm_to_m3_s
     else:
         volumetric_flow_m3_s = flow_rate / 60000.0
@@ -2969,13 +3099,14 @@ def calculate_step_result(step, metadata, t_cu_columns):
         "Flow Type": metadata["flow_type"],
         "Flow Unit": metadata["flow_unit"],
         "Flow Rate": flow_rate,
-        "Nominal Flow Rate": (
+        **hybrid_conditions(metadata),
+        "Nominal Flow Rate": np.nan if hybrid else (
             metadata["nominal_flow_rate"]
             if metadata["nominal_flow_rate"] is not None
             else round(flow_rate, 2)
         ),
         "T_IN [°C]": t_in,
-        "Nominal T_IN [°C]": (
+        "Nominal T_IN [°C]": np.nan if hybrid else (
             metadata["nominal_temperature"]
             if metadata["nominal_temperature"] is not None
             else round(t_in, 1)
@@ -2996,6 +3127,10 @@ def calculate_step_result(step, metadata, t_cu_columns):
         "Rth [K/W]": rth,
     }
 
+    if hybrid:
+        result["Flow Unit"] = measured_unit
+        if measured_unit:
+            result["Airflow [CFM]" if measured_unit == "CFM" else "Airflow [l/min]"] = flow_rate
     if metadata["part_type"] == "LTS":
         result["Subcooling [K]"] = subcooling
     elif t_adia is not None:
@@ -3141,6 +3276,8 @@ def style_excel(
     elif medium_types == {"Air"}:
         sheet.cell(1, headers["T_IN [°C]"]).value = "T_AIR_IN [°C]"
         sheet.cell(1, headers["T_OUT [°C]"]).value = "T_AIR_OUT [°C]"
+        for header in ("T_IN [°C]", "T_OUT [°C]"):
+            sheet.column_dimensions[get_column_letter(headers[header])].width = 19
 
     workbook.save(excel_file)
 
@@ -3170,23 +3307,23 @@ def create_master_excel(
 
     results[condition_header] = results["Condition Value"]
     flow_types = set(results["Flow Type"].dropna())
-    if flow_types == {"VFR"}:
+    hybrid = is_hybrid_campaign(results)
+    if hybrid:
+        flow_header = "PFAN [%]"
+    elif flow_types == {"VFR"}:
         flow_header = "VFR [l/min]"
     elif flow_types == {"CFM"}:
         flow_header = "CFM"
     else:
         flow_header = "Flow Rate"
-    results[flow_header] = results["Flow Rate"]
-
-    results = results.sort_values(
-        [
-            "Working Fluid", "Condition Value", "Orientation",
-            "Flow Type", "Nominal Flow Rate", "Nominal T_IN [°C]",
-            "Source File", "W_IN [W]",
-        ],
-        ascending=[True, False, True, True, True, True, True, True],
-        kind="stable",
-    )
+    if not hybrid:
+        results[flow_header] = results["Flow Rate"]
+    sort_keys = (["Evaporator Name", "Working Fluid", "Condition Value", "DH [mm]", "PFAN [%]"]
+                 if hybrid else ["Working Fluid", "Condition Value", "Orientation", "Flow Type",
+                                 "Nominal Flow Rate", "Nominal T_IN [°C]"])
+    sort_keys += ["Source File", "W_IN [W]"]
+    results = results.sort_values(sort_keys, ascending=[key != "Condition Value" for key in sort_keys],
+                                  kind="stable")
 
     # Identify commented CSVs that repeat an existing physical condition.
     _, repeated_groups = find_repeated_test_groups(results)
@@ -3213,14 +3350,14 @@ def create_master_excel(
     if part_type == "LTS":
         results["EVAP"] = results["Evaporator Name"]
         results["COND"] = results["Condenser Name"]
-        component_columns = ["EVAP", "COND"]
-        comment_component_column = "COND"
+        component_columns = ["EVAP"] if hybrid else ["EVAP", "COND"]
+        comment_component_column = "EVAP" if hybrid else "COND"
     else:
         results[part_type] = results["Part Number"]
         component_columns = [part_type]
         comment_component_column = part_type
 
-    if commented_repeat_indices:
+    if commented_repeat_indices and not hybrid:
         repeated_mask = results.index.isin(commented_repeat_indices)
         results.loc[repeated_mask, comment_component_column] = (
             results.loc[repeated_mask, comment_component_column].astype(str)
@@ -3257,8 +3394,11 @@ def create_master_excel(
 
     final_columns = [
         *component_columns,
-        "Working Fluid", "Orientation", condition_header, "Coolant",
-        "W_IN [W]", "W_OUT [W]", flow_header, "T_IN [°C]", "T_OUT [°C]",
+        *(["Comment"] if hybrid and results["Comment"].fillna("").ne("").any() else []),
+        "Working Fluid", "DH [mm]" if hybrid else "Orientation", condition_header, "Coolant",
+        "W_IN [W]", "W_OUT [W]", flow_header,
+        *[c for c in ("Airflow [CFM]", "Airflow [l/min]") if c in results],
+        "T_IN [°C]", "T_OUT [°C]",
         *temperature_power_columns,
         *lts_columns,
         *php_optional_columns,
@@ -3375,6 +3515,8 @@ def orientation_report_name(value):
 
 def flow_rate_report_label(flow_type, flow_rate):
     """Format either a liquid VFR or an air-flow CFM condition."""
+    if str(flow_type).upper() == "PFAN":
+        return f"PFAN {format_number(flow_rate, 2)}%"
     if str(flow_type).upper() == "CFM":
         return f"CFM {format_number(flow_rate, 2)}"
     return f"VFR {format_number(flow_rate, 2)} l/min"
@@ -3645,6 +3787,13 @@ def draw_cover_page(
         ),
     ]
 
+    hybrid = is_hybrid_campaign(results)
+    if hybrid:
+        fields_first_row[1:] = [
+            ("Evaporator ID", format_unique_values(results["Evaporator Name"])),
+            ("Height difference · DH [mm]", format_unique_values(sorted(results["DH [mm]"].unique()), format_number)),
+            ("Condenser fan · PFAN [%]", format_unique_values(sorted(results["PFAN [%]"].unique()), format_number)),
+        ]
     board_tests = is_board_report(results)
     fields_second_row = [
         ("Total heat load" if board_tests else "Applied power", format_power_range(results)),
@@ -3714,6 +3863,14 @@ def draw_cover_page(
             "electrical power is not measured. The thermal start "
             "aligns the schedule. Averages use each step's final 100 seconds."
         )
+    if hybrid:
+        context_text = (
+            "The air-cooled loop thermosyphon uses a hybrid evaporator with integrated PHPs. "
+            "Compare thermal performance, subcooling and superheating by evaporator ID, "
+            "height difference (DH), filling ratio and condenser fan setting (PFAN). "
+            "Heat removal requires measured airflow and both air temperatures. "
+            "The fan setting alone does not determine airflow."
+        )
     if transient_count:
         context_text = (('' if transient_only else context_text + ' ') +
                         'Transient (_TR) tests are plotted against time when selected in report setup; '
@@ -3753,6 +3910,9 @@ def draw_cover_page(
     ]
 
     flow_types = set(results["Flow Type"].dropna())
+    if hybrid:
+        nomenclature[6:6] = [("DH", "Evaporator–condenser height difference [mm]"),
+                             ("PFAN", "Condenser fan setting [%]")]
     if "VFR" in flow_types:
         nomenclature.insert(
             6,
@@ -3813,6 +3973,8 @@ def draw_cover_page(
 
     if part_type == "LTS":
         equations.append("Subcooling = T_COND_IN - T_COND_OUT")
+        if hybrid:
+            equations.append("Superheating = T_EVAP_OUT - T_SAT")
 
     equation_line_y = equations_y - 31
     pdf.setFillColor(report_dark)
@@ -3821,7 +3983,7 @@ def draw_cover_page(
         draw_wrapped_text(pdf, f"-  {report_display_text(equation, results)}",
                           left_x + 4, equation_line_y, section_width - 8,
                           font_size=9.5, leading=12, maximum_lines=2)
-        equation_line_y -= 31
+        equation_line_y -= 24 if hybrid else 31
 
     draw_page_footer(pdf, 1, page_width)
 
@@ -3882,6 +4044,17 @@ def filling_ratio_line_color(filling_ratio, fallback_index):
     return fallback_colors[fallback_index % len(fallback_colors)]
 
 
+def filling_condition_columns(results):
+    if is_hybrid_campaign(results):
+        return ["Working Fluid", "Coolant", "DH [mm]", "Flow Type", "PFAN [%]", "Evaporator Name"]
+    return ["Working Fluid", "Coolant", "Orientation", "Flow Type", "Nominal Flow Rate", "Nominal T_IN [°C]"]
+
+
+def hybrid_filling_label(row):
+    return (f"EVAP {row['Evaporator Name']} | DH {row['DH [mm]']:g} mm"
+            f" | PFAN {row['PFAN [%]']:g}%")
+
+
 def make_analysis_chart_image(
     results,
     y_column,
@@ -3890,14 +4063,7 @@ def make_analysis_chart_image(
     """Create all filling-ratio plots for one report page."""
     results = results[results["Condition Type"] == "FR"].copy()
 
-    group_columns = [
-        "Working Fluid",
-        "Coolant",
-        "Orientation",
-        "Flow Type",
-        "Nominal Flow Rate",
-        "Nominal T_IN [°C]",
-    ]
+    group_columns = filling_condition_columns(results)
 
     chart_groups = list(
         results.groupby(group_columns, dropna=False, sort=True)
@@ -3918,15 +4084,6 @@ def make_analysis_chart_image(
 
     for chart_index, (group_key, group_data) in enumerate(chart_groups):
         axis = axes_list[chart_index]
-        (
-            fluid,
-            coolant,
-            orientation,
-            flow_type,
-            nominal_flow_rate,
-            nominal_temperature,
-        ) = group_key
-
         filling_ratios = sorted(
             group_data.loc[
                 group_data["Condition Type"] == "FR",
@@ -3997,19 +4154,15 @@ def make_analysis_chart_image(
 
         title_parts = []
         if unique_fluids > 1:
-            title_parts.append(str(fluid))
-        title_parts.append(
-            inlet_temperature_report_label(
-                coolant,
-                nominal_temperature,
-                compact=True,
-            )
-        )
-        title_parts.append(
-            flow_rate_report_label(flow_type, nominal_flow_rate)
-        )
-        if str(orientation).upper() != "N/A":
-            title_parts.append(orientation_report_name(orientation))
+            title_parts.append(str(group_data.iloc[0]["Working Fluid"]))
+        if is_hybrid_campaign(group_data):
+            title_parts.append(hybrid_filling_label(group_data.iloc[0]))
+        else:
+            _, coolant, orientation, flow_type, nominal_flow_rate, nominal_temperature = group_key
+            title_parts += [inlet_temperature_report_label(coolant, nominal_temperature, compact=True),
+                            flow_rate_report_label(flow_type, nominal_flow_rate)]
+            if str(orientation).upper() != "N/A":
+                title_parts.append(orientation_report_name(orientation))
 
         axis.set_title(" | ".join(title_parts), fontsize=title_size, pad=7)
         axis.set_xlabel(report_display_text("Applied power, W_IN [W]", results), fontsize=label_size)
@@ -4290,6 +4443,7 @@ def plot_metric_against_filling_ratio(
 
 def make_detailed_filling_ratio_chart_image(group_data):
     """Create the four detailed filling-ratio charts for one condition."""
+    missing_inlet = is_hybrid_campaign(group_data) and group_data["T_IN [°C]"].isna().all()
     figure, axes = plt.subplots(
         2,
         2,
@@ -4297,38 +4451,21 @@ def make_detailed_filling_ratio_chart_image(group_data):
         squeeze=False,
     )
 
-    plot_metric_against_power(
-        axes[0, 0],
-        group_data,
-        "DeltaT_CU [K]",
-        "ΔT_CU vs Applied Power",
-        spread_columns=(
-            "DeltaT_CU_MIN [K]",
-            "DeltaT_CU_MAX [K]",
-        ),
-    )
-    plot_metric_against_power(
-        axes[0, 1],
-        group_data,
-        "Rth [K/W]",
-        "Thermal Resistance vs Applied Power",
-    )
-    plot_metric_against_filling_ratio(
-        axes[1, 0],
-        group_data,
-        "DeltaT_CU [K]",
-        "ΔT_CU vs Filling Ratio",
-        spread_columns=(
-            "DeltaT_CU_MIN [K]",
-            "DeltaT_CU_MAX [K]",
-        ),
-    )
-    plot_metric_against_filling_ratio(
-        axes[1, 1],
-        group_data,
-        "Rth [K/W]",
-        "Thermal Resistance vs Filling Ratio",
-    )
+    if missing_inlet:
+        metrics = [
+            ("T_CU_AVG [°C]", "T_CU_AVG", ("T_CU_MIN [°C]", "T_CU_MAX [°C]")),
+            ("Subcooling [K]", "Subcooling", None),
+        ]
+    else:
+        metrics = [
+            ("DeltaT_CU [K]", "ΔT_CU", ("DeltaT_CU_MIN [K]", "DeltaT_CU_MAX [K]")),
+            ("Rth [K/W]", "Thermal Resistance", None),
+        ]
+    for index, (metric, title, bounds) in enumerate(metrics):
+        plot_metric_against_power(axes[0, index], group_data, metric,
+                                  f"{title} vs Applied Power", spread_columns=bounds)
+        plot_metric_against_filling_ratio(axes[1, index], group_data, metric,
+                                          f"{title} vs Filling Ratio", spread_columns=bounds)
 
     figure.patch.set_facecolor("white")
     figure.tight_layout(pad=1.15, h_pad=2.0, w_pad=1.45)
@@ -4411,22 +4548,16 @@ def draw_detailed_filling_ratio_page(
     group_data,
     page_number,
 ):
-    """Draw one four-chart page for one VFR and inlet temperature."""
+    """Draw one four-chart page for each set of fixed operating conditions."""
     page_width, page_height = landscape(A4)
-    (
-        fluid,
-        coolant,
-        orientation,
-        flow_type,
-        nominal_flow_rate,
-        nominal_temperature,
-    ) = group_key
-
-    page_title = (
-        "Filling Ratio Detail - "
-        f"{flow_rate_report_label(flow_type, nominal_flow_rate)} - "
-        f"{inlet_temperature_report_label(coolant, nominal_temperature)}"
-    )
+    fluid, coolant = group_key[:2]
+    if is_hybrid_campaign(group_data):
+        page_title = "Filling Ratio Detail - " + hybrid_filling_label(group_data.iloc[0])
+        orientation = "N/A"
+    else:
+        orientation, flow_type, nominal_flow_rate, nominal_temperature = group_key[2:]
+        page_title = (f"Filling Ratio Detail - {flow_rate_report_label(flow_type, nominal_flow_rate)} - "
+                      f"{inlet_temperature_report_label(coolant, nominal_temperature)}")
 
     pdf.setFillColor(report_dark)
     pdf.setFont(report_bold_font, 15)
@@ -4443,7 +4574,9 @@ def draw_detailed_filling_ratio_page(
     subtitle_parts = [
         f"Working fluid: {fluid}",
         f"Coolant: {coolant}",
-        "Dashed bounds: ΔT_CU_MIN / ΔT_CU_MAX",
+        ("T_AIR_IN unavailable. Dashed bounds show T_CU_MIN / T_CU_MAX."
+         if is_hybrid_campaign(group_data) and group_data["T_IN [°C]"].isna().all()
+         else "Dashed bounds: ΔT_CU_MIN / ΔT_CU_MAX"),
     ]
     if str(orientation).upper() != "N/A":
         subtitle_parts.append(
@@ -4942,6 +5075,8 @@ def find_repeated_test_groups(results):
         "Nominal T_IN [°C]",
     ]
 
+    if is_hybrid_campaign(results):
+        condition_columns.extend(["DH [mm]", "PFAN [%]"])
     repeated_groups = []
     for group_key, group_data in results.groupby(
         condition_columns,
@@ -4978,8 +5113,10 @@ def primary_report_results(results):
     return primary_results
 
 
-def performance_condition_columns():
+def performance_condition_columns(results=None):
     """Columns defining one performance-characterization condition."""
+    if results is not None and is_hybrid_campaign(results):
+        return ["Working Fluid", "Coolant", "Flow Type", "PFAN [%]", "Evaporator Name", "DH [mm]"]
     return [
         "Working Fluid",
         "Coolant",
@@ -4996,7 +5133,8 @@ def find_performance_characterization_groups(results):
 
     Multiple power plateaus and repeated CSVs at the same physical condition
     do not trigger this analysis. At least one of flow rate, inlet temperature,
-    orientation, or coolant must differ.
+    orientation, or coolant must differ. Hybrid LTS runs use evaporator ID,
+    fluid, DH and fan setting instead of orientation, flow and temperature.
     """
     if results.empty:
         return []
@@ -5017,6 +5155,8 @@ def find_performance_characterization_groups(results):
         "Orientation",
     ]
 
+    if is_hybrid_campaign(filling_ratio_results):
+        detection_columns = performance_condition_columns(filling_ratio_results)
     for ratio in ratios:
         ratio_data = filling_ratio_results[
             np.isclose(
@@ -5038,6 +5178,9 @@ def find_performance_characterization_groups(results):
 
 def performance_condition_variations(condition_table):
     """Return which condition dimensions vary across one FR page."""
+    if is_hybrid_campaign(condition_table):
+        return {name: condition_table[name].nunique(dropna=False) > 1
+                for name in ("Working Fluid", "Evaporator Name", "DH [mm]", "PFAN [%]")}
     return {
         "fluid": condition_table[["Working Fluid"]].drop_duplicates().shape[0] > 1,
         "coolant_temperature": (
@@ -5058,6 +5201,13 @@ def performance_condition_variations(condition_table):
     }
 
 
+def hybrid_plot_labels(condition_key, variations, varying):
+    fluid, _, _, fan, evaporator, dh = condition_key
+    fields = [("Evaporator Name", f"EVAP {evaporator}"), ("Working Fluid", str(fluid)),
+              ("DH [mm]", f"DH {dh:g} mm"), ("PFAN [%]", f"PFAN {fan:g}%")]
+    return [label for column, label in fields if variations[column] == varying]
+
+
 def performance_common_condition_title(
     filling_ratio,
     condition_table,
@@ -5066,6 +5216,9 @@ def performance_common_condition_title(
     """Place every constant operating condition in the plot titles."""
     first_condition = condition_table.iloc[0]
     title_parts = [f"FR {format_number(filling_ratio)}%"]
+    if is_hybrid_campaign(condition_table):
+        key = tuple(first_condition[c] for c in performance_condition_columns(condition_table))
+        return " | ".join(title_parts + hybrid_plot_labels(key, variations, False))
 
     if not variations["fluid"]:
         title_parts.append(str(first_condition["Working Fluid"]))
@@ -5098,6 +5251,8 @@ def performance_condition_legend_label(
     fallback_number,
 ):
     """Put only varying operating conditions in one legend label."""
+    if condition_key[2] == "PFAN":
+        return " | ".join(hybrid_plot_labels(condition_key, variations, True)) or f"Test {fallback_number}"
     (
         fluid,
         coolant,
@@ -5199,6 +5354,15 @@ def performance_flow_key(flow_type, flow_rate):
     return str(flow_type).upper(), numeric_flow_rate
 
 
+def hybrid_series_style(key, conditions):
+    """A fan setting has one color and each evaporator/height pair one marker."""
+    _, _, _, fan, evaporator, dh = key
+    color = plt.get_cmap("viridis")(.10 + .72 * fan / 100)
+    geometries = sorted(set(zip(conditions["Evaporator Name"], conditions["DH [mm]"])))
+    markers = ("o", "s", "^", "D", "v", "P", "X", "<", ">", "h", "*")
+    return color, markers[geometries.index((evaporator, dh)) % len(markers)]
+
+
 def performance_orientation_marker(orientation):
     """Map component orientation to a consistent plot marker."""
     normalized_orientation = str(orientation).strip().upper()
@@ -5231,6 +5395,8 @@ def plot_performance_series(
     spread_columns=None,
 ):
     """Plot one condition and optional same-color dashed spread bounds."""
+    if series[value_column].isna().all():
+        return
     marker_face_color = (
         line_color
         if marker in {"x", "+"}
@@ -5265,19 +5431,12 @@ def make_performance_characterization_chart_image(
     ratio_data,
 ):
     """Create all performance curves for every condition at one FR."""
-    condition_columns = performance_condition_columns()
+    condition_columns = performance_condition_columns(ratio_data)
     condition_table = (
         ratio_data[condition_columns]
         .drop_duplicates()
         .sort_values(
-            [
-                "Flow Type",
-                "Nominal Flow Rate",
-                "Nominal T_IN [°C]",
-                "Orientation",
-                "Working Fluid",
-                "Coolant",
-            ],
+            [condition_columns[i] for i in (2, 3, 4, 5, 0, 1)],
             kind="stable",
         )
     )
@@ -5351,13 +5510,14 @@ def make_performance_characterization_chart_image(
             condition_key[2],
             condition_key[3],
         )
-        base_color = performance_temperature_color(condition_key[4])
-        line_color = adjust_performance_color_for_flow(
-            base_color,
-            flow_positions[flow_key],
-            len(flow_keys),
-        )
-        marker = performance_orientation_marker(condition_key[5])
+        if condition_key[2] == "PFAN":
+            line_color, marker = hybrid_series_style(condition_key, condition_table)
+        else:
+            base_color = performance_temperature_color(condition_key[4])
+            line_color = adjust_performance_color_for_flow(
+                base_color, flow_positions[flow_key], len(flow_keys),
+            )
+            marker = performance_orientation_marker(condition_key[5])
         legend_label = performance_condition_legend_label(
             condition_key,
             variations,
@@ -5466,6 +5626,14 @@ def make_performance_characterization_chart_image(
         )
         active_axes.append(subcooling_axis)
 
+    if is_hybrid_campaign(ratio_data) and ratio_data["T_IN [°C]"].isna().all():
+        # Give the two available quantities the whole page.
+        delta_axis.remove()
+        resistance_axis.remove()
+        active_axes = active_axes[2:]
+        layout = figure.add_gridspec(2, 1)
+        for index, axis in enumerate(active_axes):
+            axis.set_subplotspec(layout[index, 0])
     legend_columns = 2 if len(condition_keys) > 5 else 1
     for axis in active_axes:
         axis.set_xlim(left=0)
@@ -5520,13 +5688,17 @@ def draw_performance_characterization_page(
     pdf.drawString(
         32,
         page_height - 51,
-        "Color: inlet temperature (10°C blue to 60°C red)  |  "
-        "Shade: flow rate (lower is lighter)  |  Marker: orientation",
+        ("Color: condenser fan setting (PFAN)  |  Marker: evaporator and height difference (DH)"
+         if is_hybrid_campaign(ratio_data) else
+         "Color: inlet temperature (10°C blue to 60°C red)  |  "
+         "Shade: flow rate (lower is lighter)  |  Marker: orientation"),
     )
     pdf.drawString(
         32,
         page_height - 62,
-        report_display_text("Dashed bounds show ΔT_CU_MIN/MAX and T_CU_MIN/MAX.", ratio_data),
+        ("T_AIR_IN unavailable. Temperature rise and thermal resistance omitted. Dashed bounds show T_CU_MIN/MAX."
+         if is_hybrid_campaign(ratio_data) and ratio_data["T_IN [°C]"].isna().all() else
+         report_display_text("Dashed bounds show ΔT_CU_MIN/MAX and T_CU_MIN/MAX.", ratio_data)),
     )
 
     pdf.setStrokeColor(report_light_grey)
@@ -5553,6 +5725,9 @@ def draw_performance_characterization_page(
 
 def repeated_condition_label(group_key, show_fluid, show_orientation):
     """Build a concise chart title for one repeated physical condition."""
+    if group_key[7] == "PFAN":
+        return (f"{group_key[0]} | {group_key[2]} | FR {group_key[5]:g}%"
+                f" | DH {group_key[-2]:g} mm | PFAN {group_key[-1]:g}%")
     (
         _part_name,
         _part_number,
@@ -5711,7 +5886,8 @@ def plot_repeated_test_metric(
 
 def make_repeated_tests_chart_image(results, part_type, repeated_groups):
     """Create every repeated-test comparison chart on one report page."""
-    metric_columns = ["DeltaT_CU [K]"]
+    no_inlet = is_hybrid_campaign(results) and results["T_IN [°C]"].isna().all()
+    metric_columns = ["T_CU_AVG [°C]" if no_inlet else "DeltaT_CU [K]"]
     if part_type == "LTS" and "Subcooling [K]" in results.columns:
         metric_columns.append("Subcooling [K]")
 
@@ -5795,7 +5971,9 @@ def draw_repeated_tests_page(
         "ΔT_CU comparison for CSV files tested at identical conditions. "
         "Dashed bounds show ΔT_CU_MIN and ΔT_CU_MAX."
     )
-    if part_type == "LTS":
+    if is_hybrid_campaign(results) and results["T_IN [°C]"].isna().all():
+        subtitle = "T_AIR_IN unavailable. Comparing average copper temperature and subcooling at identical conditions."
+    elif part_type == "LTS":
         subtitle += " Subcooling is shown alongside ΔT_CU."
     pdf.drawString(32, page_height - 51, report_display_text(subtitle, results))
 
@@ -6187,6 +6365,8 @@ def make_test_raw_data_chart_image(
 
 def raw_test_page_title(metadata):
     """Build the condition title used by one raw-data test page."""
+    if metadata.get("flow_type") == "PFAN":
+        return "Test T_CU detail - " + hybrid_label(metadata)
     if metadata["condition_type"] == "FR":
         condition_label = f"FR {format_number(metadata['condition_value'])}%"
     else:
@@ -6243,7 +6423,7 @@ def draw_test_raw_data_page(
         f"Report date: {date.today().isoformat()}",
     )
 
-    subtitle = f"CSV: {test_detail['source_file']}"
+    subtitle = f"CSV: {report_source_name(test_detail)}"
     comment = str(metadata.get("comment", "")).strip()
     if comment:
         subtitle += f"  |  Comment: {comment}"
@@ -6336,7 +6516,7 @@ def create_pdf_report(
             True,
         )
     )
-    include_summary = bool(len(analysis_results)) and report_configuration.get("include_test_summary", is_board_report(results) or bool(include_filling_ratio_analysis))
+    include_summary = bool(len(analysis_results)) and report_configuration.get("include_test_summary", is_board_report(results) or is_hybrid_campaign(results) or bool(include_filling_ratio_analysis))
     include_colormaps = report_configuration.get("include_colormaps", True)
     selected_colormap_files = set(
         report_configuration.get(
@@ -6396,14 +6576,7 @@ def create_pdf_report(
             ),
         )
 
-        detailed_group_columns = [
-            "Working Fluid",
-            "Coolant",
-            "Orientation",
-            "Flow Type",
-            "Nominal Flow Rate",
-            "Nominal T_IN [°C]",
-        ]
+        detailed_group_columns = filling_condition_columns(analysis_results)
         filling_ratio_results = analysis_results[
             analysis_results["Condition Type"] == "FR"
         ].copy()
@@ -6568,6 +6741,17 @@ def main(
             raise ValueError("Keep Shift2DC server tests in a separate 00_RawData folder from ordinary PSU tests.")
         return process_shift2dc_files(shift_files, output_folder, shift2dc_configurations, open_pdf_when_done, report_configuration)
 
+    # Separate different LTS test rigs so neither inherits the other's condition axes.
+    hybrid_files = [f for f in raw_files if is_hybrid_file(f)]
+    if hybrid_files and len(hybrid_files) < len(raw_files):
+        ordinary_files = [f for f in raw_files if f not in hybrid_files]
+        process_heater_files(ordinary_files, output_folder, report_configuration, open_pdf_when_done)
+        return process_heater_files(hybrid_files, output_folder, report_configuration, open_pdf_when_done,
+                                    output_prefix="HybridEvapPDM_")
+    return process_heater_files(raw_files, output_folder, report_configuration, open_pdf_when_done)
+
+
+def process_heater_files(raw_files, output_folder, report_configuration, open_pdf_when_done, output_prefix=""):
     metadata_by_file = {}
     cleaned_by_file = {}
     part_types, fluids, orientations = set(), set(), set()
@@ -6603,8 +6787,8 @@ def main(
         )
 
     part_type = next(iter(part_types))
-    excel_output_file = output_folder / f"{part_type}_Test_Averages.xlsx"
-    report_output_file = output_folder / f"{part_type}_Test_Report.pdf"
+    excel_output_file = output_folder / f"{output_prefix}{part_type}_Test_Averages.xlsx"
+    report_output_file = output_folder / f"{output_prefix}{part_type}_Test_Report.pdf"
 
     if not all_t_cu_columns:
         raise ValueError("No T_CU columns were found")
@@ -6617,7 +6801,11 @@ def main(
         f"{max(minimum_step_size, sample_size)} measurement points"
     )
     print(f"Fluids found: {', '.join(sorted(fluids))}")
-    print(f"Orientations found: {', '.join(sorted(orientations))}")
+    if any(meta["flow_type"] == "PFAN" for meta in metadata_by_file.values()):
+        print("DH [mm]:", sorted({meta["dh_mm"] for meta in metadata_by_file.values() if "dh_mm" in meta}))
+        print("PFAN [%]:", sorted({meta["fan_power_percent"] for meta in metadata_by_file.values() if "fan_power_percent" in meta}))
+    else:
+        print(f"Orientations found: {', '.join(sorted(orientations))}")
     if filling_ratios:
         print("Filling ratios covered: " + ", ".join(f"{x:g}%" for x in sorted(filling_ratios, reverse=True)))
     if charges:
@@ -6708,15 +6896,17 @@ CORRELATION_ALIASES = {
     'power': ['powerw', 'power', 'wpsu', 'wpsuw', 'win', 'winw', 'inputq', 'heatloadw', 'heatload'],
     'fluid': ['fluid', 'workingfluid', 'inputfluid', 'refrigerant'],
     'orientation': ['orientation', 'inputorientation', 'orientationcode'],
+    'height_difference': ['dh', 'dhmm', 'inputdh', 'inputdhmm', 'heightdifferencemm'],
+    'fan_power': ['pfan', 'pfanpercent', 'inputpfan', 'fanpowerpercent', 'inputpfanpercent'],
     'water_flow': ['mfrlmin', 'vfrlmin', 'vfr', 'mfr', 'inputvfr', 'waterflowlmin'],
     'htc': ['htc', 'inputhtc', 'htcwm2k', 'htcwm²k'],
     'air_flow': ['cfm', 'aircfm', 'inputcfm'],
-    'inlet_temperature': ['twater', 'twaterc', 'twaterin', 'twaterinc', 'tair', 'tairc', 'tairin', 'tw', 'tin', 'inputtcool', 'inputtcoolant', 'inputtwater', 'inputtair', 'inputtc', 'coolanttemperaturec', 'coolanttemperature'],
+    'inlet_temperature': ['twater', 'twaterc', 'twaterin', 'twaterinc', 'tair', 'tairc', 'tairin', 'tairinc', 'tw', 'tin', 'inputtcool', 'inputtcoolant', 'inputtwater', 'inputtair', 'inputtc', 'coolanttemperaturec', 'coolanttemperature'],
     'filling_ratio': ['fr', 'frpercent', 'fillingratio', 'inputfr', 'fillingratiopercent'],
     'charge': ['charge', 'ch', 'chargeg'],
     'coolant': ['coolant', 'coolingfluid'],
     'component': ['php', 'component', 'part', 'project', 'phpproject', 'phptypeproject', 'testarticle', 'inputproject'],
-    'evaporator': ['evap', 'evaporator'],
+    'evaporator': ['evap', 'evaporator', 'evapid', 'evaporatorid', 'inputevap', 'inputevapid'],
     'condenser': ['cond', 'condenser'],
     'comment': ['comment', 'testcomment'],
 }
@@ -6725,6 +6915,10 @@ CORRELATION_ALIASES = {
 def correlation_kind(header):
     token = correlation_token(header)
     return next((key for key, aliases in CORRELATION_ALIASES.items() if token in aliases), None)
+
+
+def hybrid_reference(headers):
+    return {'height_difference', 'fan_power'} <= {correlation_kind(h) for h in headers}
 
 
 def correlation_role(header):
@@ -6744,7 +6938,9 @@ def correlation_value(value, kind=None):
     if value is None or str(value).strip() == '':
         return None
     text = str(value).strip()
-    if kind == 'filling_ratio' and text.endswith('%'):
+    if kind == 'evaporator':
+        return text.casefold()  # Preserve identifiers such as 01 and 1.
+    if kind in ('filling_ratio', 'fan_power') and text.endswith('%'):
         text = text[:-1].strip()
     try:
         number = float(text.replace(',', '.') if ',' in text and '.' not in text else text)
@@ -6782,6 +6978,8 @@ def correlation_reference_records(sheet, header_row=1):
     if not power or not fluid:
         raise ValueError('The reference must contain Power and Fluid headers.')
     component = next((h for h in headers if correlation_kind(h)=='component'), None)
+    if not component and hybrid_reference(headers):
+        component = next((h for h in headers if correlation_kind(h)=='evaporator'), None)
     previous = None
     rows = []
     for r in range(header_row+1, sheet.max_row+1):
@@ -6796,7 +6994,7 @@ def correlation_reference_records(sheet, header_row=1):
                 record[component] = previous
         for h,c in headers.items():
             cell=sheet.cell(r,c)
-            if correlation_kind(h)=='filling_ratio' and '%' in cell.number_format and isinstance(record[h],(int,float)):
+            if correlation_kind(h) in ('filling_ratio', 'fan_power') and '%' in cell.number_format and isinstance(record[h],(int,float)):
                 record[h] *= 100
         rows.append((r,record))
     return rows
@@ -6880,7 +7078,7 @@ def correlation_read_source(path, sheet_name=None, header_row=1):
                if any(sheet.cell(r, c).value is not None for c in headers.values())]
     for r,record in records:
         for h,c in headers.items():
-            if correlation_kind(h)=='filling_ratio' and '%' in sheet.cell(r,c).number_format and isinstance(record[h],(int,float)):
+            if correlation_kind(h) in ('filling_ratio', 'fan_power') and '%' in sheet.cell(r,c).number_format and isinstance(record[h],(int,float)):
                 record[h] *= 100
     workbook.close()
     return correlation_prepare_source(list(headers), records)
@@ -6891,9 +7089,15 @@ def correlation_auto_mapping(sheet, header_row, source_titles):
     headers=correlation_headers(sheet,header_row)
     rows=correlation_reference_records(sheet,header_row)
     htc_available=any(correlation_kind(h)=='htc' for h in source_titles)
+    hybrid = hybrid_reference(headers)
     defaults={}
     for title in headers:
         kind=correlation_kind(title);role=correlation_role(title)
+        if hybrid and kind == 'comment':
+            role = 'Ignore'
+        if hybrid and role == 'Condition' and (kind == 'inlet_temperature' or correlation_token(title).startswith(
+                ('wout', 'tairout', 'airflow', 'tcond', 'psat', 'tsat', 'superheating'))):
+            role = 'Experimental'  # Measured temperatures and flow are not setpoints.
         candidates=[h for h in source_titles if correlation_token(h)==correlation_token(title)
                     or kind is not None and correlation_kind(h)==kind]
         preset={'role':role,'column':'','constant':'','note':''}
@@ -6931,11 +7135,17 @@ def correlation_plan(reference, sheet_name, header_row, records, mappings, metri
     kinds = {correlation_kind(name) for name in mappings}
     if not {'power', 'fluid'} <= kinds:
         raise ValueError('Heat load and working fluid must both be matching conditions. Use recognized titles such as Power [W] and Fluid.')
-    required={'component','orientation','filling_ratio','inlet_temperature'}
+    required={'component','orientation','filling_ratio'}
+    if hybrid_reference(headers):
+        required.update({'evaporator', 'height_difference', 'fan_power'})
+    else:
+        required.add('inlet_temperature')
     absent=[h for h in headers if correlation_kind(h) in required and h not in mappings]
     if absent:
         raise ValueError('Required matching conditions: '+', '.join(absent)+'. Map a source column or enter an explicit constant.')
-    if any(correlation_kind(h) in ('htc','water_flow','air_flow') for h in headers) and not kinds.intersection({'htc','water_flow','air_flow'}):
+    flow_kinds = {'htc', 'water_flow', 'air_flow'}
+    if (not hybrid_reference(headers) and any(correlation_kind(h) in flow_kinds for h in headers)
+            and not kinds.intersection(flow_kinds)):
         raise ValueError('Match the cooling condition using HTC or flow rate.')
     signatures={correlation_physics_signature(record) for _,record in records}
     if len(signatures)>1:
@@ -7155,7 +7365,7 @@ def correlation_find_result(headers, metric, version, delta=False):
     return matches[0] if matches else None
 
 def correlation_format_and_chart(wb, ws, header_row):
-    """Refresh the correlation view for all PHPs and current solver labels."""
+    """Refresh the correlation view for the selected test articles and solvers."""
     from openpyxl.styles import Border, Side
     from openpyxl.chart import ScatterChart, Series, Reference
     from openpyxl.chart.series import SeriesLabel, XYSeries
@@ -7168,8 +7378,14 @@ def correlation_format_and_chart(wb, ws, header_row):
     if not records:return
     rows=[r for r,_ in records];last=max(rows);lastcol=max(headers.values())
     kindcols={correlation_kind(h):c for h,c in headers.items() if correlation_kind(h)}
+    hybrid = hybrid_reference(headers)
     rawexp=next((c for h,c in headers.items() if correlation_role(h)=='Experimental' and correlation_is_temperature(h)),None)
     exp=next((c for h,c in headers.items() if correlation_role(h)=='Experimental' and 'delta' in correlation_token(h)),None)
+    if hybrid:
+        # The generated workbook also contains refrigerant inlet/outlet temperatures.
+        # Use the copper mean and its rise, never an individual sensor or a spread.
+        rawexp = headers.get('T_CU_AVG [°C]', rawexp)
+        exp = headers.get('DeltaT_CU [K]', exp)
     inlet=kindcols.get('inlet_temperature');power=kindcols.get('power')
     palette=['2878A0','8B5DA8','BD6D25','36866B','BB4D70','5266AE']
     rawcols=[(h,c) for h,c in headers.items() if correlation_role(h)=='Simulation' and correlation_is_temperature(h)]
@@ -7180,15 +7396,19 @@ def correlation_format_and_chart(wb, ws, header_row):
         found=correlation_find_result(headers,h,label,delta=True)
         if found:raw_to_delta[c]=found[1]
     component=kindcols.get('component');projects={};project_blocks=[]
+    if hybrid and not component:
+        component = kindcols.get('evaporator')
     group_colors=['E3ECF5','E8E5F3','E3F0EB','F6ECDD']
     # Records above retain the merged label before the cells are made writable.
     if component:
         for merged in list(ws.merged_cells.ranges):
             if merged.min_col==merged.max_col==component and merged.min_row>header_row:
                 ws.unmerge_cells(str(merged))
+    group_kinds = ({'component','evaporator','fluid','filling_ratio','height_difference','fan_power'}
+                   if hybrid else {'component','fluid','orientation','filling_ratio','water_flow','htc','inlet_temperature'})
     previous=None
     for r,record in records:
-        php=next((record[h] for h,c in headers.items() if c==component),'All PHPs') or 'Unspecified PHP'
+        php=next((record[h] for h,c in headers.items() if c==component),'All tests' if hybrid else 'All PHPs') or 'Unspecified'
         projects.setdefault(str(php),[]).append(r)
         if project_blocks and project_blocks[-1]['name']==str(php) and project_blocks[-1]['last']==r-1:
             project_blocks[-1]['last']=r
@@ -7197,7 +7417,7 @@ def correlation_format_and_chart(wb, ws, header_row):
         if component and ws.cell(r,component).value in (None,''):
             correlation_literal(ws.cell(r,component),php)
         group=tuple(correlation_value(record[h],correlation_kind(h)) for h in headers
-                    if correlation_kind(h) in ('component','fluid','orientation','filling_ratio','water_flow','htc','inlet_temperature'))
+                    if correlation_kind(h) in group_kinds)
         boundary=previous is None or group!=previous;previous=group
         project_start=r==projects[str(php)][0]
         for h,c in headers.items():
@@ -7207,7 +7427,7 @@ def correlation_format_and_chart(wb, ws, header_row):
             numeric=isinstance(cell.value,(int,float)) or cell.data_type=='f'
             cell.alignment=Alignment(horizontal='center' if correlation_kind(h)=='orientation' else 'right' if numeric else 'left',vertical='center')
             if numeric:
-                cell.number_format='0%' if correlation_kind(h)=='filling_ratio' and '%' in cell.number_format else '0' if correlation_kind(h) in ('power','filling_ratio') else '#,##0' if correlation_kind(h)=='htc' else '0.0#' if correlation_kind(h)=='water_flow' else '0.0'
+                cell.number_format='0%' if correlation_kind(h) in ('filling_ratio','fan_power') and '%' in cell.number_format else '0' if correlation_kind(h) in ('power','filling_ratio') else '#,##0' if correlation_kind(h)=='htc' else '0.0#' if correlation_kind(h)=='water_flow' else '0.0'
             if c==component:
                 cell.fill=PatternFill('solid',fgColor=group_colors[list(projects).index(str(php))%len(group_colors)])
                 cell.font=Font(name='Arial',size=10,color='203344',bold=True)
@@ -7340,7 +7560,7 @@ def correlation_format_and_chart(wb, ws, header_row):
         chart.x_axis.scaling.min=chart.y_axis.scaling.min=0
         chart.x_axis.scaling.max=chart.y_axis.scaling.max=limit
         ws.add_chart(chart,f'{get_column_letter(col)}{row}')
-    parity('All PHPs: available correlations',rows,left,6,by_project=True)
+    parity('All hybrid evaporators' if hybrid else 'All PHPs: available correlations',rows,left,6,by_project=True)
     first_name=next(iter(projects));parity(first_name+': solver comparison',projects[first_name],right,6)
     # Preserve the two established T4H heat-load views, grouped by actual inputs.
     fluidcol=kindcols.get('fluid');flowcol=kindcols.get('water_flow')
@@ -7351,14 +7571,18 @@ def correlation_format_and_chart(wb, ws, header_row):
         selected=[r for r in firstrows if str(ws.cell(r,fluidcol).value).strip()==fluid]
         groups={}
         for r in selected:
-            key=tuple(ws.cell(r,kindcols[k]).value for k in ['filling_ratio','orientation','water_flow'] if k in kindcols)
+            key=tuple(ws.cell(r,kindcols[k]).value for k in ['filling_ratio','orientation','water_flow','height_difference','fan_power'] if k in kindcols)
             groups.setdefault(key,[]).append(r)
         if len(groups)>4:continue
         chart=setup(f'{first_name} · {fluid}','Heat load [W]','Evaporator temperature [°C]')
         for index,(group,rs) in enumerate(groups.items()):
             condition=' / '.join(str(v) for v in group)
             fixed = all(len({ws.cell(r,kindcols[k]).value for r in selected}) == 1 for k in ('filling_ratio','orientation') if k in kindcols)
-            if flowcol and fixed:
+            if hybrid:
+                condition = ' / '.join(f'{label} {ws.cell(rs[0],kindcols[k]).value}{unit}'
+                    for k, label, unit in [('filling_ratio','FR','%'), ('height_difference','DH',' mm'),
+                                           ('fan_power','PFAN','%')] if k in kindcols)
+            elif flowcol and fixed:
                 condition=f'{ws.cell(rs[0],flowcol).value:g} l/min'
             else:
                 condition=' / '.join(f'{ws.cell(rs[0],kindcols[k]).value}{unit}' for k,unit in [('filling_ratio','%'),('orientation',''),('water_flow',' l/min')] if k in kindcols)
@@ -7474,6 +7698,7 @@ def correlation_scroll_area(root):
     frame = ttk.Frame(root)
     frame.pack(fill='both', expand=True, padx=12, pady=8)
     canvas = Canvas(frame, highlightthickness=0)
+    enable_scrolling(canvas)
     scrollbar = ttk.Scrollbar(frame, orient='vertical', command=canvas.yview)
     canvas.configure(yscrollcommand=scrollbar.set)
     scrollbar.pack(side='right', fill='y')
@@ -7502,7 +7727,7 @@ def correlation_choose_sheet(root, path):
         def accept():
             result.append(chosen.get())
             dialog.destroy()
-        ttk.Button(dialog, text='Continue', command=accept).pack(pady=10)
+        ttk.Button(dialog, text='Continue', style='Primary.TButton', command=accept).pack(pady=10)
         dialog.grab_set()
         root.wait_window(dialog)
         if not result:
@@ -7517,6 +7742,7 @@ def run_correlation_gui():
     from tkinter import ttk, filedialog, messagebox
     root = tk.Tk()
     root.withdraw()
+    apply_desktop_style(root)
     try:
         reference = filedialog.askopenfilename(parent=root, title='Select reference experimental / simulation workbook', filetypes=[('Excel workbook', '*.xlsx')])
         if not reference:
@@ -7542,7 +7768,8 @@ def run_correlation_gui():
                                           if row[col-1] is not None}) for title, col in headers.items()}
         workbook.close()
         root.title('Correlation analysis — test conditions, physics and solver')
-        root.geometry('1180x740')
+        center_window(root, 1180, 800)
+        desktop_header(root, "Correlation analysis", compact=True)
         root.deiconify()
         match = re.search(r'v\d+(?:\.\d+)+', Path(source).name, re.I)
         existing_labels=list(dict.fromkeys(re.split(r'(?i)\bsim\s+',h,maxsplit=1)[-1] for h in headers if correlation_role(h)=='Simulation' and 'delta' not in correlation_token(h)))
@@ -7551,17 +7778,23 @@ def run_correlation_gui():
         signatures=list(dict.fromkeys(correlation_physics_signature(record) for _,record in records))
         signature_labels=['; '.join(f'{k}={v or "unspecified"}' for k,v in signature if v) or 'No physics metadata in export' for signature in signatures]
         physics_selection=tk.StringVar(value=signature_labels[0] if len(signature_labels)==1 else '')
-        top = ttk.Frame(root)
-        top.pack(fill='x', padx=12, pady=10)
+        footer = ttk.Frame(root, padding=(16, 10))
+        footer.pack(side="bottom", fill="x")
+        top = ttk.Frame(root, padding=(16, 12))
+        top.pack(fill='x', padx=12, pady=(10, 0))
         ttk.Label(top, text=f'Reference: {Path(reference).name} / {sheet}\nSimulation: {Path(source).name} — {len(records)} rows').pack(anchor='w')
         ttk.Label(top, text='Physics / solver label (select existing to update it; enter a new label to add a comparison)').pack(anchor='w', pady=(8, 0))
         ttk.Combobox(top, textvariable=version, values=existing_labels, width=65).pack(anchor='w')
         ttk.Label(top,text='Source configuration').pack(anchor='w')
         ttk.Combobox(top,textvariable=physics_selection,values=signature_labels,state='readonly',width=135).pack(anchor='w')
-        ttk.Label(top, text='Shared conditions are mapped automatically. Missing conditions that are constant in the reference are filled automatically.\nHTC takes priority over VFR/MFR. PHP/project, FR and orientation must match. If absent in the export, enter explicit constants or map angle/roll pairs to ES/H/U.', wraplength=1120).pack(anchor='w', pady=8)
+        guidance = ('Match evaporator ID, fluid, heat load, FR, DH in mm and PFAN in %. '
+                    'Check any constant values before importing.' if hybrid_reference(headers) else
+                    'Check the automatically matched conditions and constants. HTC takes priority over VFR/MFR. '
+                    'Match the project, FR and orientation. Map angle/roll pairs to ES/H/U when needed.')
+        ttk.Label(top, text=guidance, wraplength=1050).pack(anchor='w', pady=8)
         body = correlation_scroll_area(root)
         for c, title in enumerate(['Reference column', 'Role', 'Simulation column', 'Constant value', 'Optional value mapping']):
-            ttk.Label(body, text=title).grid(row=0, column=c, sticky='w', padx=4)
+            ttk.Label(body, text=title, style="Heading.TLabel").grid(row=0, column=c, sticky='w', padx=4)
         controls = {}
         def edit_values(title, column, lookup, button):
             if column.get() not in source_titles:
@@ -7588,7 +7821,7 @@ def run_correlation_gui():
                 button.configure(text='Map values…' if clear else f'Edit mapping ({len(values)})')
                 dialog.destroy()
             ttk.Button(buttons, text='Use values unchanged', command=lambda: apply_values(True)).pack(side='left')
-            ttk.Button(buttons, text='Apply mapping', command=apply_values).pack(side='right')
+            ttk.Button(buttons, text='Apply mapping', style='Primary.TButton', command=apply_values).pack(side='right')
             dialog.grab_set()
         for r, title in enumerate(headers, 1):
             preset = defaults[title]
@@ -7616,8 +7849,6 @@ def run_correlation_gui():
             selected = tk.BooleanVar(value=suggested)
             ttk.Checkbutton(body, text=title, variable=selected).grid(row=r, column=0, columnspan=5, sticky='w', pady=2)
             metric_controls[title] = selected
-        footer = ttk.Frame(root)
-        footer.pack(fill='x', padx=12, pady=12)
 
         def preview_save():
             try:
@@ -7675,12 +7906,12 @@ def run_correlation_gui():
                         root.destroy()
                     except Exception as error:
                         messagebox.showerror('Cannot save correlation', str(error), parent=preview)
-                ttk.Button(preview, text='Save updated workbook', command=save, state='normal' if plan['counts'].get('Matched') else 'disabled').pack(pady=12)
+                ttk.Button(preview, text='Save updated workbook', style='Primary.TButton', command=save, state='normal' if plan['counts'].get('Matched') else 'disabled').pack(pady=12)
                 preview.grab_set()
             except Exception as error:
                 messagebox.showerror('Check correlation settings', str(error), parent=root)
 
-        ttk.Button(footer, text='Preview matches', command=preview_save).pack(side='right')
+        ttk.Button(footer, text='Preview matches', style="Primary.TButton", command=preview_save).pack(side='right')
         ttk.Button(footer, text='Cancel', command=root.destroy).pack(side='left')
         root.mainloop()
     except Exception as error:
@@ -7692,23 +7923,206 @@ def run_correlation_gui():
             pass
 
 
+# Shared desktop palette. Clam lets ttk render the same controls on Windows and Linux.
+UI_INK = "#173731"
+UI_MUTED = "#536D66"
+UI_GREEN = "#08694F"
+UI_NAVY = "#103D36"
+UI_MINT = "#67DEAF"
+UI_LINE = "#CFDFD9"
+UI_BG = "#F1F6F4"
+UI_WHITE = "#FFFFFF"
+
+
+def apply_desktop_style(root):
+    style = ttk.Style(root)
+    if "clam" in style.theme_names():
+        style.theme_use("clam")
+    root.configure(background=UI_BG)
+    root.option_add("*Font", "{Segoe UI} 10")
+    root.option_add("*Toplevel.background", UI_BG)
+    root.option_add("*Canvas.background", UI_WHITE)
+    root.option_add("*Listbox.background", UI_WHITE)
+    root.option_add("*Listbox.foreground", UI_INK)
+    root.option_add("*Listbox.selectBackground", UI_GREEN)
+    root.option_add("*Listbox.selectForeground", UI_WHITE)
+    style.configure(".", font=("Segoe UI", 10), background=UI_WHITE, foreground=UI_INK,
+                    troughcolor=UI_BG, bordercolor=UI_LINE, focuscolor=UI_GREEN,
+                    selectbackground=UI_GREEN, selectforeground=UI_WHITE)
+    style.configure("Heading.TLabel", font=("Segoe UI", 10, "bold"), foreground=UI_GREEN)
+    style.configure("Muted.TLabel", foreground=UI_MUTED)
+    style.configure("TLabelframe", relief="solid", borderwidth=1, bordercolor=UI_LINE)
+    style.configure("TLabelframe.Label", foreground=UI_GREEN, font=("Segoe UI", 10, "bold"))
+    style.configure("TButton", padding=(11, 6), background=UI_WHITE, bordercolor=UI_LINE,
+                    lightcolor=UI_WHITE, darkcolor=UI_WHITE, relief="flat")
+    style.map("TButton", background=[("pressed", "#D7EDE3"), ("active", "#EAF6F0")],
+              foreground=[("disabled", "#869B94")], bordercolor=[("focus", UI_GREEN)])
+    style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), foreground=UI_WHITE,
+                    background=UI_GREEN, lightcolor=UI_GREEN, darkcolor=UI_GREEN,
+                    bordercolor=UI_GREEN, focuscolor=UI_MINT, padding=(16, 8))
+    style.map("Primary.TButton", background=[("disabled", "#DCE7E3"), ("pressed", UI_NAVY),
+              ("active", "#085840")], foreground=[("disabled", UI_MUTED), ("!disabled", UI_WHITE)])
+    style.configure("TCheckbutton", padding=(2, 3), indicatorbackground=UI_WHITE)
+    style.map("TCheckbutton", background=[("active", "#EDF7F2")],
+              foreground=[("disabled", "#748781")],
+              indicatorbackground=[("disabled", "#E9EFEF"), ("selected", "#B8E8D5")])
+    for name in ("TEntry", "TCombobox"):
+        style.configure(name, padding=(5, 4), fieldbackground=UI_WHITE, bordercolor=UI_LINE)
+        style.map(name, bordercolor=[("focus", UI_GREEN)], fieldbackground=[
+            ("disabled", UI_BG), ("readonly", UI_WHITE)])
+    style.configure("TNotebook", background=UI_BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
+    style.configure("TNotebook.Tab", padding=(15, 9), font=("Segoe UI", 10, "bold"),
+                    background=UI_BG, foreground=UI_MUTED)
+    style.map("TNotebook.Tab", background=[("selected", UI_WHITE), ("active", "#E0F0E9")],
+              foreground=[("selected", UI_GREEN), ("active", UI_INK)])
+    style.configure("Treeview", rowheight=27, fieldbackground=UI_WHITE)
+    style.configure("Treeview.Heading", background="#E4F2EC", font=("Segoe UI", 10, "bold"))
+    style.map("Treeview", background=[("selected", UI_GREEN)], foreground=[("selected", UI_WHITE)])
+    return style
+
+
+def center_window(root, width, height):
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    width, height = min(width, sw - 36), min(height, sh - 80)
+    root.geometry(f"{width}x{height}+{max(0, (sw-width)//2)}+{max(0, (sh-height)//2-15)}")
+
+
+def desktop_header(parent, title, compact=False):
+    """A common title strip with two stylized thermal histories."""
+    band = tk.Frame(parent, bg=UI_NAVY)
+    band.pack(side="top", fill="x")
+    text = tk.Frame(band, bg=UI_NAVY)
+    text.pack(side="left", padx=24, pady=12 if compact else 21)
+    tk.Label(text, text="JJ COOLING", fg=UI_MINT, bg=UI_NAVY,
+             font=("Segoe UI", 9, "bold")).pack(anchor="w")
+    tk.Label(text, text=title, fg=UI_WHITE, bg=UI_NAVY,
+             font=("Segoe UI", 16 if compact else 22, "bold")).pack(anchor="w")
+    graphic = tk.Canvas(band, width=173, height=60, bg=UI_NAVY, highlightthickness=0)
+    graphic.pack(side="right", padx=25, pady=6)
+    for x in range(5, 174, 28):
+        graphic.create_line(x, 4, x, 56, fill="#235047")
+    for y in (9, 29, 49):
+        graphic.create_line(5, y, 173, y, fill="#235047")
+    for offset, color in [(0, UI_MINT), (10, "#8CB9D3")]:
+        points = [(6, 44), (32, 44), (44, 25), (62, 21), (90, 21),
+                  (100, 9), (130, 9), (144, 30), (169, 31)]
+        coords = [v for x, y in points for v in (x, y + offset)]
+        graphic.create_line(*coords, fill=color, width=2, smooth=True, splinesteps=16)
+        graphic.create_oval(166, 28 + offset, 172, 34 + offset, fill=color, outline="")
+    return band
+
+
+def report_tab(notebook, title):
+    page = ttk.Frame(notebook)
+    notebook.add(page, text=title)
+    surface = tk.Canvas(page, highlightthickness=0, background=UI_WHITE)
+    scroll = ttk.Scrollbar(page, orient="vertical", command=surface.yview)
+    scroll.pack(side="right", fill="y")
+    surface.pack(fill="both", expand=True)
+    surface.configure(yscrollcommand=scroll.set)
+    body = ttk.Frame(surface, padding=(18, 14))
+    body.columnconfigure(0, weight=1)
+    item = surface.create_window((0, 0), window=body, anchor="nw")
+    body.bind("<Configure>", lambda e: surface.configure(scrollregion=surface.bbox("all")))
+    surface.bind("<Configure>", lambda e: surface.itemconfigure(item, width=e.width))
+    enable_scrolling(surface)
+    return body
+
+
+def enable_scrolling(surface):
+    """Mouse wheel follows the closest scrollable panel, including nested lists."""
+    surface._wheel_target = True
+    window = surface.winfo_toplevel()
+    if getattr(window, "_wheel_bound", False):
+        return
+    window._wheel_bound = True
+
+    def wheel(event):
+        delta = getattr(event, "delta", 0)
+        direction = -1 if getattr(event, "num", None) == 4 or delta > 0 else 1
+        widget = window.winfo_containing(event.x_root, event.y_root)
+        while widget is not None:
+            if getattr(widget, "_wheel_target", False):
+                lo, hi = widget.yview()
+                if (direction < 0 and lo > 0) or (direction > 0 and hi < 1):
+                    widget.yview_scroll(direction * 3, "units")
+                    return "break"
+            widget = getattr(widget, "master", None)
+    for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        window.bind(sequence, wheel, add="+")
+
+
+def add_analysis_choice(parent, title, description, kind, callback):
+    """One focusable row, including the graph, title and supporting text."""
+    card = tk.Frame(parent, bg=UI_WHITE, highlightthickness=1, highlightbackground=UI_LINE,
+                    highlightcolor=UI_GREEN, takefocus=True, cursor="hand2")
+    card.pack(fill="x", pady=(0, 12))
+    icon = tk.Canvas(card, width=52, height=52, bg="#E3F5ED", highlightthickness=0)
+    icon.pack(side="left", padx=(18, 15), pady=19)
+    icon.create_line(10, 10, 10, 42, 43, 42, width=1, fill="#7EA99B")
+    if kind == "test":
+        icon.create_line(11, 35, 19, 35, 19, 25, 30, 25, 30, 14, 43, 14,
+                         width=2, fill=UI_GREEN)
+        icon.create_line(11, 39, 22, 38, 25, 31, 32, 29, 37, 20, 43, 19,
+                         width=2, fill="#387AA0", smooth=True)
+    else:
+        icon.create_line(13, 39, 42, 10, width=1, dash=(3, 2), fill=UI_GREEN)
+        for x, y in ((15, 34), (21, 33), (24, 24), (31, 24), (34, 14), (41, 14)):
+            icon.create_oval(x-2, y-2, x+2, y+2, fill=UI_GREEN, outline="")
+    arrow = tk.Canvas(card, width=22, height=28, bg=UI_WHITE, highlightthickness=0)
+    arrow.pack(side="right", padx=(10, 18))
+    arrow.create_line(4, 14, 18, 14, 12, 8, 18, 14, 12, 20, width=2, fill=UI_GREEN)
+    copy = tk.Frame(card, bg=UI_WHITE)
+    copy.pack(side="left", fill="both", expand=True, pady=15)
+    heading = tk.Label(copy, bg=UI_WHITE, fg=UI_INK, text=title, font=("Segoe UI", 13, "bold"))
+    heading.pack(anchor="w")
+    note = tk.Label(copy, bg=UI_WHITE, fg=UI_MUTED, text=description, justify="left",
+                    font=("Segoe UI", 10), wraplength=415)
+    note.pack(anchor="w", pady=(2, 0))
+    copy.bind("<Configure>", lambda e: note.configure(wraplength=max(150, e.width - 4)))
+
+    def highlight(active):
+        shade = "#F5FCF8" if active else UI_WHITE
+        for element in (card, arrow, copy, heading, note):
+            element.configure(bg=shade)
+        card.configure(highlightbackground=UI_GREEN if active else UI_LINE)
+    for element in (card, icon, arrow, copy, heading, note):
+        element.bind("<Button-1>", lambda _event: callback(kind))
+    card.bind("<Enter>", lambda _event: highlight(True))
+    card.bind("<Leave>", lambda _event: highlight(False))
+    for key in ("<Return>", "<space>"):
+        card.bind(key, lambda _event: callback(kind))
+    return card
+
+
 def launch_analysis_gui():
-    import tkinter as tk
-    from tkinter import ttk
     root = tk.Tk()
-    root.title('JJCooling Data Processor')
-    root.geometry('480x230')
+    root.title("JJ Cooling | Data Processor")
+    apply_desktop_style(root)
+    desktop_header(root, "Data Processor")
     selected = []
-    ttk.Label(root, text='What would you like to analyse?', font=('Segoe UI', 14)).pack(pady=24)
+
     def choose(mode):
         selected.append(mode)
         root.destroy()
-    ttk.Button(root, text='Test data — generate Excel and PDF report', command=lambda: choose('test')).pack(fill='x', padx=30, pady=7)
-    ttk.Button(root, text='Correlation — compare physics / solvers with tests', command=lambda: choose('correlation')).pack(fill='x', padx=30, pady=7)
+
+    panel = tk.Frame(root, bg=UI_BG)
+    panel.pack(fill="both", expand=True, padx=24, pady=(18, 12))
+    tk.Label(panel, text="Choose an analysis", bg=UI_BG, fg=UI_INK,
+             font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 12))
+    first = add_analysis_choice(panel, "Test results",
+        "Process raw CSV files and generate an Excel workbook and PDF report.", "test", choose)
+    add_analysis_choice(panel, "Correlation analysis",
+        "Match simulation results to experiments and compare solver performance.", "correlation", choose)
+    root.bind("<Escape>", lambda _event: root.destroy())
+    root.update_idletasks()
+    center_window(root, max(625, root.winfo_reqwidth()), root.winfo_reqheight() + 4)
+    root.minsize(min(490, root.winfo_screenwidth()-36), min(root.winfo_reqheight(), root.winfo_screenheight()-80))
+    first.focus_set()
     root.mainloop()
-    if selected == ['test']:
+    if selected == ["test"]:
         main()
-    elif selected == ['correlation']:
+    elif selected == ["correlation"]:
         run_correlation_gui()
 
 
@@ -8057,10 +8471,14 @@ def overwrite_shift2dc_csv(path, data):
 
 def show_shift2dc_dialog(data, source_name):
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-    root=tk.Tk();root.title('Shift2DC server test')
-    root.geometry(f"{min(1100,root.winfo_screenwidth()-60)}x{min(900,root.winfo_screenheight()-80)}")
+    root = tk.Tk()
+    root.title('JJ Cooling | Shift2DC server test')
+    apply_desktop_style(root)
+    center_window(root, 1100, 900)
+    desktop_header(root, "Shift2DC heat loads", compact=True)
     actions=ttk.Frame(root);actions.pack(side='bottom',fill='x',padx=14,pady=10)
     body_canvas=tk.Canvas(root,highlightthickness=0)
+    enable_scrolling(body_canvas)
     body_scroll=ttk.Scrollbar(root,orient='vertical',command=body_canvas.yview)
     body_scroll.pack(side='right',fill='y');body_canvas.pack(fill='both',expand=True)
     body_canvas.configure(yscrollcommand=body_scroll.set)
@@ -8190,7 +8608,8 @@ def show_shift2dc_dialog(data, source_name):
             output.append(build());root.destroy()
         except Exception as error:messagebox.showerror('Check schedule',str(error),parent=root)
     for label,command in [('Detect start',detect),('Preview schedule',preview),('Continue to report setup',accept),('Cancel',root.destroy)]:
-        ttk.Button(actions,text=label,command=command).pack(side='left',padx=5)
+        ttk.Button(actions, text=label, command=command,
+                   style="Primary.TButton" if command == accept else "TButton").pack(side='left', padx=5)
     draw();detect();root.mainloop();plt.close(fig)
     return output[0] if output else None
 
